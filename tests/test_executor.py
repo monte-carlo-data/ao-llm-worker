@@ -569,8 +569,9 @@ class TestThrottle:
         worker.join(timeout=1)
 
         assert not worker.is_alive()
-        assert results == [Deferred(BATCH_1, ROW_1, "model-1")]
-        assert results[0].reason is DeferralReason.STOPPING
+        assert results == [
+            Deferred(BATCH_1, ROW_1, "model-1", reason=DeferralReason.STOPPING)
+        ]
         assert provider.calls == 0
 
     def test_stopping_cuts_a_retry_backoff_short(self):
@@ -586,7 +587,9 @@ class TestThrottle:
             provider, retry_max_attempts=3, retry_max_backoff=30, stop_event=stop_event
         ).invoke(_make_input())
 
-        assert result == Deferred(BATCH_1, ROW_1, "model-1")
+        assert result == Deferred(
+            BATCH_1, ROW_1, "model-1", reason=DeferralReason.STOPPING
+        )
         assert provider.calls == 1
         assert time.monotonic() - started < 0.5  # first backoff would be 1s
 
@@ -669,6 +672,14 @@ class TestThrottle:
         assert isinstance(result, Deferred)
         assert result.reason is DeferralReason.THROTTLED
         assert result.error_code == "TooManyRequests"
+
+    def test_deferrals_with_different_reasons_are_not_equal(self):
+        # The reason decides what happens to the row in an aborted batch, so
+        # a test comparing deferrals must see it.
+        throttled = Deferred(BATCH_1, ROW_1, "model-1", DeferralReason.THROTTLED)
+        stopping = Deferred(BATCH_1, ROW_1, "model-1", DeferralReason.STOPPING)
+
+        assert throttled != stopping
 
     def test_row_stopped_after_an_abort_stays_deferred(self):
         stop_event = threading.Event()

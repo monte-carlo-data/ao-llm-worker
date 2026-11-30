@@ -62,7 +62,7 @@ class Deferred:
     batch_id: UUID
     row_id: UUID
     model_id: str
-    reason: DeferralReason = field(default=DeferralReason.THROTTLED, compare=False)
+    reason: DeferralReason = DeferralReason.THROTTLED
     # The provider's error code for a throttle; empty when stopping.
     error_code: str = field(default="", compare=False)
 
