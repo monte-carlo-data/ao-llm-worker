@@ -22,6 +22,20 @@ def _gate(min_pause=1.0, max_pause=8.0):
     return ThrottleGate(min_pause, max_pause, clock=clock), clock
 
 
+class _ObservedEvent(threading.Event):
+    """An event that releases ``blocking`` each time a caller starts waiting on
+    it, so a test can set it knowing the caller is blocked, not about to
+    check it."""
+
+    def __init__(self):
+        super().__init__()
+        self.blocking = threading.Semaphore(0)
+
+    def wait(self, timeout=None):
+        self.blocking.release()
+        return super().wait(timeout)
+
+
 class TestPauseGrowth:
     def test_first_throttle_pauses_for_min(self):
         gate, clock = _gate()
@@ -155,21 +169,20 @@ class TestWait:
     def test_stop_event_wakes_every_waiter(self):
         gate = ThrottleGate(30.0, 30.0)
         gate.on_throttle("m", call_started_at=gate.now())
-        stop = threading.Event()
+        stop = _ObservedEvent()
         results = []
 
-        entered = threading.Semaphore(0)
-
-        def wait():
-            entered.release()
-            results.append(gate.wait("m", stop))
-
-        threads = [threading.Thread(target=wait) for _ in range(5)]
+        threads = [
+            threading.Thread(
+                target=lambda: results.append(gate.wait("m", stop)), daemon=True
+            )
+            for _ in range(5)
+        ]
         for t in threads:
             t.start()
+        # Every thread is in the pause's blocking wait, so the stop wakes them.
         for _ in threads:
-            assert entered.acquire(timeout=1)
-        time.sleep(0.05)  # every thread is now blocked in the pause
+            assert stop.blocking.acquire(timeout=1)
         stop.set()
         for t in threads:
             t.join(timeout=1)

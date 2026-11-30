@@ -552,19 +552,20 @@ class TestThrottle:
         assert result.error == "Batch aborted"
 
     def test_stopping_during_a_pause_defers_without_calling(self):
-        gate = _EnteringGate(30.0, 30.0)
+        gate = ThrottleGate(30.0, 30.0)
         gate.on_throttle("model-1", call_started_at=gate.now())
-        stop_event = threading.Event()
+        stop_event = _ObservedEvent()
         provider = FakeProvider()
         executor = _executor(provider, throttle_gate=gate, stop_event=stop_event)
         results = []
         worker = threading.Thread(
-            target=lambda: results.append(executor.invoke(_make_input()))
+            target=lambda: results.append(executor.invoke(_make_input())),
+            daemon=True,
         )
 
         worker.start()
-        assert gate.entered.wait(timeout=1)
-        time.sleep(0.05)  # the row is now blocked in the pause
+        # The row is in the pause's blocking wait, so the stop below wakes it.
+        assert stop_event.blocking.acquire(timeout=1)
         stop_event.set()
         worker.join(timeout=1)
 
@@ -788,16 +789,18 @@ class TestThrottleRowAge:
         assert result.error == "bad request"
 
 
-class _EnteringGate(ThrottleGate):
-    """A gate that signals when a caller starts waiting."""
+class _ObservedEvent(threading.Event):
+    """An event that releases ``blocking`` each time a caller starts waiting on
+    it, so a test can set it knowing the caller is blocked, not about to
+    check it."""
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.entered = threading.Event()
+    def __init__(self):
+        super().__init__()
+        self.blocking = threading.Semaphore(0)
 
-    def wait(self, model_id, *wake_events):
-        self.entered.set()
-        return super().wait(model_id, *wake_events)
+    def wait(self, timeout=None):
+        self.blocking.release()
+        return super().wait(timeout)
 
 
 class _FakeClock:
