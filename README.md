@@ -129,9 +129,11 @@ that haven't started, and rows waiting out a throttle pause or a retry backoff,
 are deferred as `stopping`, not failed. They and the batch's remaining pages
 stay `pending` for the next worker.
 
-Each in-flight call can take up to the client timeout (120 seconds) on each of
-the SDK's own attempts: botocore makes 5 attempts by default, and the Anthropic
-SDK retries twice. Size the termination grace period with that in mind. If the
+As a rough bound, each in-flight call can take the client timeout (120 seconds
+on Bedrock; `LLM_REQUEST_TIMEOUT_SECONDS` on Vertex and Foundry) on each of the
+SDK's own attempts, plus a few seconds of backoff between attempts: botocore
+makes 5 attempts by default, and the Anthropic SDK retries twice. Size the
+termination grace period with that in mind. If the
 worker is killed before it finishes, results it hasn't written yet (they are
 written in chunks of 50) are lost, and the next worker processes those rows
 again.
