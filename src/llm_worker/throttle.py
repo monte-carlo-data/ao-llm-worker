@@ -3,8 +3,10 @@
 A provider throttle (Bedrock ``ThrottlingException``, Anthropic 429/529) means
 the quota or capacity behind one model is exhausted. Rather than each thread
 backing off on its own, the executor reports throttles here and every thread
-waits on the same pause before calling that model again. Other models are not
-affected, because Bedrock quotas are per model.
+waits on the same pause before calling that model again. Other models aren't
+paused, because Bedrock quotas are per model. A thread waiting out a pause is
+still held, though, so when many rows in a page belong to the paused model,
+rows for other models wait for a free thread.
 
 Rules:
 

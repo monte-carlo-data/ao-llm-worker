@@ -87,10 +87,11 @@ A throttled call doesn't fail its row. Throttles are Bedrock's
 - **The model pauses.** Every worker thread stops calling that model for
   `THROTTLE_PAUSE_MIN_SECONDS`, and each new pause doubles, up to
   `THROTTLE_PAUSE_MAX_SECONDS`. A burst of throttles grows the pause once. A
-  success resets the next pause to the minimum. Other models aren't paused:
-  rows for other models in the same page keep running. Batches are handled one
-  at a time, though, so a batch waiting on a paused model delays the batches
-  after it.
+  success resets the next pause to the minimum. Other models aren't paused,
+  but a row waiting out a pause holds its worker thread, so when a page has
+  many rows for the paused model, rows for other models in that page wait for
+  a free thread. Batches are handled one at a time, so a batch waiting on a
+  paused model also delays the batches after it.
 - **The turn ends.** After a page with deferred rows, the worker moves on to the
   next batch instead of fetching the same rows again. When every batch in a
   pass deferred rows, it waits `POLL_INTERVAL` before polling again.
