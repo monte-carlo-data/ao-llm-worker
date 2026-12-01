@@ -182,6 +182,7 @@ class BedrockProvider(LLMProvider):
             is_rejection=_is_temperature_rejection,
             log_event="bedrock_temperature_unsupported",
             omit_temperature=omits_temperature(request),
+            resolved_model=resolved_model,
         )
 
     def classify_error(self, exc: BaseException) -> ErrorDisposition:
@@ -193,6 +194,9 @@ class BedrockProvider(LLMProvider):
         if _is_retryable(exc):
             return ErrorDisposition.RETRY
         return ErrorDisposition.FAIL_ROW
+
+    def _response_request_id(self, raw_response: object) -> str | None:
+        return _request_id(raw_response) if isinstance(raw_response, dict) else None
 
     def error_request_id(self, exc: BaseException) -> str | None:
         if isinstance(exc, ClientError):

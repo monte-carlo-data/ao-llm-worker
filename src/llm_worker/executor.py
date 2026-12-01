@@ -24,6 +24,7 @@ from tenacity import (
     wait_exponential,
 )
 
+from llm_worker.call_context import CallContext, call_context
 from llm_worker.clickhouse import LLMInput, LLMResult
 from llm_worker.contract import ContractRequest, build_request, resolve_model_ref
 from llm_worker.errors import error_fields
@@ -239,9 +240,12 @@ class BatchExecutor:
         abort_event: threading.Event | None = None,
         *,
         received_at: float | None = None,
+        database: str | None = None,
     ) -> RowOutcome:
         """Run one row. ``received_at`` is the gate-clock time the row's page was
-        fetched (default: now), so the row's age grows as the worker holds it."""
+        fetched (default: now), so the row's age grows as the worker holds it.
+        ``database`` is the tenant database the row came from, for attributing
+        its model calls in logs."""
         if received_at is None:
             received_at = self._gate.now()
 
@@ -292,7 +296,11 @@ class BatchExecutor:
             )
 
         try:
-            response = self._complete_with_retry(request, abort_event)
+            context = CallContext(
+                database, str(input_row.batch_id), str(input_row.row_id)
+            )
+            with call_context(context):
+                response = self._complete_with_retry(request, abort_event)
             logger.info(
                 "row_complete",
                 extra={
@@ -353,7 +361,9 @@ class BatchExecutor:
                 error=str(e),
             )
 
-    def process_batch_iter(self, inputs: list[LLMInput]) -> Iterator[RowOutcome]:
+    def process_batch_iter(
+        self, inputs: list[LLMInput], *, database: str | None = None
+    ) -> Iterator[RowOutcome]:
         abort_event = threading.Event()
         pending_inputs = iter(inputs)
         aborted_rows: list[LLMInput] = []
@@ -371,7 +381,11 @@ class BatchExecutor:
 
             def submit(row: LLMInput) -> None:
                 future = executor.submit(
-                    self.invoke, row, abort_event, received_at=received_at
+                    self.invoke,
+                    row,
+                    abort_event,
+                    received_at=received_at,
+                    database=database,
                 )
                 in_flight[future] = row
 
@@ -446,5 +460,7 @@ class BatchExecutor:
             else:
                 yield outcome
 
-    def process_batch(self, inputs: list[LLMInput]) -> list[RowOutcome]:
-        return list(self.process_batch_iter(inputs))
+    def process_batch(
+        self, inputs: list[LLMInput], *, database: str | None = None
+    ) -> list[RowOutcome]:
+        return list(self.process_batch_iter(inputs, database=database))
