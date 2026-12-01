@@ -87,11 +87,10 @@ A throttled call doesn't fail its row. Throttles are Bedrock's
 - **The model pauses.** Every worker thread stops calling that model for
   `THROTTLE_PAUSE_MIN_SECONDS`, and each new pause doubles, up to
   `THROTTLE_PAUSE_MAX_SECONDS`. A burst of throttles grows the pause once. A
-  success resets the next pause to the minimum. Other models aren't paused,
-  but a row waiting out a pause holds its worker thread, so when a page has
-  many rows for the paused model, rows for other models in that page wait for
-  a free thread. Batches are handled one at a time, so a batch waiting on a
-  paused model also delays the batches after it.
+  success resets the next pause to the minimum. Other models aren't paused.
+- **Rows for a paused model are deferred.** A row whose model is paused is
+  deferred as `model_paused` without a call, so it doesn't hold a worker thread
+  and rows for other models keep running.
 - **The turn ends.** After a page with deferred rows, the worker moves on to the
   next batch instead of fetching the same rows again. When every batch in a
   pass deferred rows, it waits `POLL_INTERVAL` before polling again.
@@ -102,15 +101,13 @@ A throttled call doesn't fail its row. Throttles are Bedrock's
   pass over pending batches later, so adding the max pause is a heuristic that
   leaves room for one more pause before the limit, not a bound on when the next
   attempt comes. ClickHouse measures the age from the row's `created_at`, and
-  the worker adds the time since it fetched the row. A row past the limit still
-  waits out its model's pause and gets one call; it fails only if that call is
-  throttled too. The limit must be greater than `THROTTLE_PAUSE_MAX_SECONDS`.
+  the worker adds the time since it fetched the row. A row is never failed for
+  its age while its model is paused: it is deferred until the pause ends, gets
+  one call, and fails only if that call is throttled too. The limit must be greater than `THROTTLE_PAUSE_MAX_SECONDS`.
 - **Late results under sustained throttling.** The worker doesn't know how
-  long the reader of a batch waits for it. Batches are handled one at a time,
-  and each turn on a batch throttled on a paused model waits out the pause, so
-  under sustained throttling a pass can take several pauses. A deferred row can
-  then come back after the reader has stopped waiting, and the reader times out
-  instead of seeing per-row errors.
+  long the reader of a batch waits for it. Under sustained throttling a
+  deferred row can come back after the reader has stopped waiting, and the
+  reader times out instead of seeing per-row errors.
 
 Other transient errors, such as 5xx responses (including Vertex 503 and 504),
 timeouts and connection errors, are retried up to `RETRY_MAX_ATTEMPTS` and then
@@ -125,8 +122,8 @@ These logs carry error codes, never prompt or response content.
 
 On SIGTERM or SIGINT the worker stops starting new provider calls, waits for
 the calls already in flight, writes their results and exits. Rows in the page
-that haven't started, and rows waiting out a throttle pause or a retry backoff,
-are deferred as `stopping`, not failed. They and the batch's remaining pages
+that haven't started, and rows waiting out a retry backoff, are deferred as
+`stopping`, not failed. They and the batch's remaining pages
 stay `pending` for the next worker.
 
 As a rough bound, each in-flight call can take the client timeout (120 seconds
