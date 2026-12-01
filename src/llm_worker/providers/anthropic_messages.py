@@ -65,6 +65,9 @@ class AnthropicMessagesProvider(LLMProvider):
         )
         return _to_llm_response(response, request)
 
+    def error_request_id(self, exc: BaseException) -> str | None:
+        return exc.request_id if isinstance(exc, APIStatusError) else None
+
     def classify_error(self, exc: BaseException) -> ErrorDisposition:
         # Classify server errors by status code: the clients map them to
         # different classes (the Vertex client raises InternalServerError for
@@ -144,6 +147,7 @@ def _to_llm_response(response, request: ContractRequest) -> LLMResponse:
         output=output,
         input_tokens=usage.input_tokens if usage else 0,
         output_tokens=usage.output_tokens if usage else 0,
+        request_id=getattr(response, "_request_id", None),
     )
 
 

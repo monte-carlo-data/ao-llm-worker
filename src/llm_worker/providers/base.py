@@ -101,6 +101,9 @@ class LLMResponse:
     output: dict
     input_tokens: int
     output_tokens: int
+    # The backend's id for the call, for matching a log line to its billing and
+    # support records. None when the backend doesn't return one.
+    request_id: str | None = None
 
 
 class ErrorDisposition(Enum):
@@ -151,6 +154,10 @@ class LLMProvider(ABC):
         """A short, content-free name for ``exc``, for logs. Never the message,
         which may echo request content."""
         return type(exc).__name__
+
+    def error_request_id(self, exc: BaseException) -> str | None:
+        """The backend's id for a failed call, when ``exc`` carries one."""
+        return None
 
     def _complete_with_temperature_fallback(
         self,
