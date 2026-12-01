@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from types import FrameType
 from uuid import UUID
@@ -61,11 +61,17 @@ class BatchTurn:
 
     ``deferred_rows`` counts rows left without a result in this turn (throttled,
     or the worker stopped); the batch stays pending and a later turn retries
-    them.
+    them. ``results_written`` counts the results this turn wrote.
     """
 
     status: TurnStatus
     deferred_rows: int = 0
+    results_written: int = 0
+
+    @property
+    def wrote(self) -> bool:
+        """Whether the turn changed the batch: wrote results or completed it."""
+        return self.results_written > 0 or self.status is TurnStatus.COMPLETED
 
 
 @dataclass(frozen=True)
@@ -109,17 +115,19 @@ class LLMWorkerService:
         while not self._should_stop:
             self._maybe_publish_worker_info()
             try:
-                progressed = False
-                for batch_id in self._ch.get_pending_batches():
+                wrote = False
+                pending = self._ch.get_pending_batches()
+                # Forget batches another worker completed.
+                self._started_batches.intersection_update(pending)
+                for batch_id in pending:
                     if self._should_stop:
                         break
-                    turn = self.process_single_batch(batch_id)
-                    if turn.status is TurnStatus.COMPLETED:
-                        progressed = True
-                # Wait when there was nothing to do, or when every batch only
-                # deferred rows: polling again at once would refetch rows the
-                # backend is still throttling.
-                if not progressed:
+                    if self.process_single_batch(batch_id).wrote:
+                        wrote = True
+                # Wait only when the pass wrote nothing: there was nothing to
+                # do, or every row was deferred, and polling again at once would
+                # refetch rows the backend is still throttling.
+                if not wrote:
                     self._idle_wait()
             except ClickHouseError as exc:
                 logger.error("polling_error", extra=error_fields(exc))
@@ -156,11 +164,17 @@ class LLMWorkerService:
         self._worker_info_next_at = now + WORKER_INFO_REPUBLISH_SECONDS
 
     def process_single_batch(self, batch_id: UUID) -> BatchTurn:
-        """Process pages of a batch until it completes, defers or is interrupted."""
+        """Process pages of a batch until it completes, defers or is interrupted.
+
+        The pages follow each other without a wait. The returned turn counts the
+        results written across all of them.
+        """
+        results_written = 0
         while True:
             turn = self.process_batch_page(batch_id)
+            results_written += turn.results_written
             if turn.status is not TurnStatus.PAGE_WRITTEN:
-                return turn
+                return replace(turn, results_written=results_written)
 
     def process_batch_page(self, batch_id: UUID) -> BatchTurn:
         """Process one page of a batch's rows without a result.
@@ -187,19 +201,19 @@ class LLMWorkerService:
             "batch_page_fetched",
             extra={"batch_id": str(batch_id), "rows": len(rows)},
         )
-        deferred_rows = self._write_results_in_chunks(
+        results_written, deferred_rows = self._write_results_in_chunks(
             self._executor.process_batch_iter(rows, database=self._ch.database)
         )
         self._maybe_publish_worker_info()
         if not deferred_rows:
-            return BatchTurn(TurnStatus.PAGE_WRITTEN)
+            return BatchTurn(TurnStatus.PAGE_WRITTEN, 0, results_written)
 
         # Deferred rows have no result, so the next page would fetch them again
         # straight away. End the turn and let a later poll retry them. Rows
         # deferred because the worker is stopping, possibly alongside throttled
         # ones, leave the batch for the next worker.
         if self._should_stop:
-            return self._interrupted(batch_id, deferred_rows)
+            return self._interrupted(batch_id, deferred_rows, results_written)
         _, total_completed, total_failed = self._ch.get_batch_counts(batch_id)
         logger.info(
             "batch_deferred",
@@ -210,7 +224,7 @@ class LLMWorkerService:
                 "failed": total_failed,
             },
         )
-        return BatchTurn(TurnStatus.DEFERRED, deferred_rows)
+        return BatchTurn(TurnStatus.DEFERRED, deferred_rows, results_written)
 
     def _complete_batch(self, batch_id: UUID) -> BatchTurn:
         """Mark a batch with no rows left complete."""
@@ -249,16 +263,22 @@ class LLMWorkerService:
         return BatchTurn(TurnStatus.COMPLETED)
 
     @staticmethod
-    def _interrupted(batch_id: UUID, deferred_rows: int) -> BatchTurn:
+    def _interrupted(
+        batch_id: UUID, deferred_rows: int, results_written: int = 0
+    ) -> BatchTurn:
         logger.info(
             "batch_interrupted",
             extra={"batch_id": str(batch_id), "deferred_rows": deferred_rows},
         )
-        return BatchTurn(TurnStatus.INTERRUPTED, deferred_rows)
+        return BatchTurn(TurnStatus.INTERRUPTED, deferred_rows, results_written)
 
-    def _write_results_in_chunks(self, results: Iterable[RowOutcome]) -> int:
-        """Write results in chunks and return how many rows were deferred."""
+    def _write_results_in_chunks(
+        self, results: Iterable[RowOutcome]
+    ) -> tuple[int, int]:
+        """Write results in chunks. Returns how many results were written and
+        how many rows were deferred."""
         pending: list[LLMResult] = []
+        written = 0
         deferred = 0
 
         for result in results:
@@ -268,11 +288,13 @@ class LLMWorkerService:
             pending.append(result)
             if len(pending) >= RESULT_WRITE_BATCH_SIZE:
                 self._write_results_with_retry(pending)
+                written += len(pending)
                 pending = []
 
         if pending:
             self._write_results_with_retry(pending)
-        return deferred
+            written += len(pending)
+        return written, deferred
 
     def _write_results_with_retry(self, results: list[LLMResult]) -> None:
         retrying = Retrying(
