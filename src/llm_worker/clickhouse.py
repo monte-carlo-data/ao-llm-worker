@@ -3,6 +3,7 @@
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 from uuid import UUID, uuid4
 
 import clickhouse_connect
@@ -60,9 +61,17 @@ class LLMResult:
 
 
 class ClickHouseClient:
+    """One connection to ClickHouse, bound to a tenant database.
+
+    Built with no ``database`` it connects without one, for discovering the
+    databases the worker can serve.
+    """
+
     def __init__(
         self,
         config: ClickHouseConfig | None = None,
+        database: str | None = None,
+        *,
         client: Client | None = None,
         pending_batch_limit: int = 100,
         batch_page_size: int = 100,
@@ -76,14 +85,17 @@ class ClickHouseClient:
         if client:
             self._client = client
         elif config:
+            # Without a database, the connection uses the user's default, which
+            # discovery doesn't depend on.
+            bound: dict[str, Any] = {"database": database} if database else {}
             self._client = clickhouse_connect.get_client(
                 host=config.host,
                 port=config.port,
                 username=config.user,
                 password=config.password,
-                database=config.database,
                 secure=bool(config.ca_cert),
                 verify=config.ca_cert or True,
+                **bound,
             )
         else:
             raise ValueError("Either config or client must be provided")
@@ -92,6 +104,9 @@ class ClickHouseClient:
     def database(self) -> str | None:
         """The database this client reads and writes."""
         return self._client.database
+
+    def close(self) -> None:
+        self._client.close()
 
     def write_worker_info(
         self, cloud: str, provider: str, capabilities: Sequence[str]

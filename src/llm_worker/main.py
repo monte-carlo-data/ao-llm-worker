@@ -433,6 +433,7 @@ def _run() -> None:
     provider_config = load_provider_config(os.environ.get("LLM_PROVIDER", "bedrock"))
     ch = ClickHouseClient(
         config.clickhouse,
+        config.clickhouse.database,
         pending_batch_limit=config.pending_batch_limit,
         batch_page_size=config.batch_page_size,
     )
