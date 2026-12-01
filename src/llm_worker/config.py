@@ -23,7 +23,6 @@ class ClickHouseConfig:
     port: int
     user: str
     password: str
-    database: str
     ca_cert: str
 
 
@@ -174,6 +173,11 @@ def load_foundry_config() -> FoundryConfig:
 
 
 def load_config() -> ServiceConfig:
+    """Read the service settings from the environment. Called once at startup."""
+    # The worker serves every database its user's grants reach, so a configured
+    # database no longer applies.
+    if "CH_DATABASE" in os.environ:
+        logger.warning("ch_database_ignored")
     # Provider-agnostic: config is a leaf module. The composition root (main.run)
     # resolves the provider config and adapter via the providers registry, keeping
     # the dependency one-directional (providers -> config).
@@ -204,7 +208,6 @@ def load_config() -> ServiceConfig:
             port=_parse_env_int("CH_PORT", "8123"),
             user=os.environ.get("CH_USER", "default"),
             password=os.environ.get("CH_PASSWORD", ""),
-            database=os.environ.get("CH_DATABASE", "default"),
             ca_cert=os.environ.get("CH_CA_CERT", ""),
         ),
         max_workers=_parse_env_int("MAX_WORKERS", str(DEFAULT_MAX_WORKERS)),

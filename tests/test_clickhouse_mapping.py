@@ -46,7 +46,7 @@ def test_get_batch_rows_selects_age_from_clickhouse_clock(mocker):
 
 
 _CONFIG = ClickHouseConfig(
-    host="ch", port=8443, user="llm_worker", password="pw", database="", ca_cert=""
+    host="ch", port=8443, user="llm_worker", password="pw", ca_cert=""
 )
 
 

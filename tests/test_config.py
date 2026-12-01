@@ -12,7 +12,6 @@ def test_load_config_defaults():
     assert config.clickhouse.port == 8123
     assert config.clickhouse.user == "default"
     assert config.clickhouse.password == ""
-    assert config.clickhouse.database == "default"
     assert config.max_workers == 20
     assert config.retry_max_attempts == 5
     assert config.retry_max_backoff == 30
@@ -22,6 +21,23 @@ def test_load_config_defaults():
     assert config.throttle_pause_max_seconds == 60
     assert config.throttle_max_row_age_seconds == 600
     assert config.deadline_grace_seconds == 120
+
+
+def test_ch_database_is_ignored_with_a_warning(monkeypatch, caplog):
+    monkeypatch.setenv("CH_DATABASE", "otel_traces")
+
+    load_config()
+
+    warnings = [r for r in caplog.records if r.getMessage() == "ch_database_ignored"]
+    assert len(warnings) == 1
+
+
+def test_no_warning_without_ch_database(monkeypatch, caplog):
+    monkeypatch.delenv("CH_DATABASE", raising=False)
+
+    load_config()
+
+    assert "ch_database_ignored" not in [r.getMessage() for r in caplog.records]
 
 
 @pytest.mark.parametrize("grace", ["0", "300"])
@@ -69,7 +85,6 @@ def test_load_config_from_env(monkeypatch):
     monkeypatch.setenv("CH_PORT", "9000")
     monkeypatch.setenv("CH_USER", "admin")
     monkeypatch.setenv("CH_PASSWORD", "secret")
-    monkeypatch.setenv("CH_DATABASE", "mydb")
     monkeypatch.setenv("MAX_WORKERS", "50")
     monkeypatch.setenv("RETRY_MAX_ATTEMPTS", "3")
     monkeypatch.setenv("RETRY_MAX_BACKOFF", "60")
@@ -81,7 +96,6 @@ def test_load_config_from_env(monkeypatch):
     assert config.clickhouse.port == 9000
     assert config.clickhouse.user == "admin"
     assert config.clickhouse.password == "secret"
-    assert config.clickhouse.database == "mydb"
     assert config.max_workers == 50
     assert config.retry_max_attempts == 3
     assert config.retry_max_backoff == 60
