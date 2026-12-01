@@ -20,6 +20,7 @@ from llm_worker.main import (
     WorkerInfo,
     run,
 )
+from llm_worker.providers.base import LLMResponse
 from llm_worker.throttle import ThrottleGate
 
 BATCH_1 = UUID("00000000-0000-0000-0000-000000000001")
@@ -361,7 +362,7 @@ class TestIdleWait:
         service = LLMWorkerService(
             ch, MagicMock(), 7, worker_info=WORKER_INFO, stop_event=stop_event
         )
-        mocker.patch.object(service, "process_single_batch", side_effect=turns)
+        mocker.patch.object(service, "process_batch_page", side_effect=turns)
         return service, calls
 
     def test_waits_when_every_batch_in_a_pass_deferred(self, mocker):
@@ -1009,3 +1010,58 @@ class TestSigtermDuringThrottlePause:
         provider.complete.assert_not_called()
         ch.write_results.assert_not_called()  # no failed rows
         ch.write_batch_status.assert_not_called()  # batch stays pending
+
+
+class TestPassMovesPastAPausedBatch:
+    def test_second_batch_progresses_while_the_first_is_on_a_paused_model(self):
+        gate = ThrottleGate(30.0, 30.0)
+        gate.on_throttle("paused-model", call_started_at=gate.now())
+        provider = MagicMock()
+        provider.complete.return_value = LLMResponse({"output_text": "ok"}, 0, 0)
+        stop_event = threading.Event()
+        executor = BatchExecutor(
+            provider,
+            2,
+            1,
+            0,
+            throttle_gate=gate,
+            stop_event=stop_event,
+            max_row_age_seconds=600,
+        )
+        pages = {
+            BATCH_1: [[LLMInput(BATCH_1, UUID(int=1), "paused-model", "a", "{}", "")]],
+            BATCH_2: [
+                [LLMInput(BATCH_2, UUID(int=2), "other-model", "b", "{}", "")],
+                [LLMInput(BATCH_2, UUID(int=3), "other-model", "c", "{}", "")],
+                [],
+            ],
+        }
+        fetched: list[UUID] = []
+
+        def get_batch_rows(batch_id):
+            fetched.append(batch_id)
+            return pages[batch_id].pop(0)
+
+        ch = MagicMock()
+        ch.get_batch_rows.side_effect = get_batch_rows
+        ch.get_batch_counts.return_value = (2, 2, 0)
+        service = LLMWorkerService(
+            ch, executor, 30, worker_info=WORKER_INFO, stop_event=stop_event
+        )
+
+        def poll():
+            if ch.get_pending_batches.call_count > 1:
+                service.stop()
+                return []
+            return [BATCH_1, BATCH_2]
+
+        ch.get_pending_batches.side_effect = poll
+
+        service.run()
+
+        # The paused batch is fetched once and left; the second batch runs all
+        # its pages and completes in the same pass.
+        assert fetched == [BATCH_1, BATCH_2, BATCH_2, BATCH_2]
+        written = [r.row_id for c in ch.write_results.call_args_list for r in c.args[0]]
+        assert written == [UUID(int=2), UUID(int=3)]
+        ch.write_batch_status.assert_called_once_with(BATCH_2, "complete", 2, 2, 0)

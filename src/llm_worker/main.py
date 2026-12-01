@@ -6,6 +6,7 @@ import signal
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -74,6 +75,34 @@ class BatchTurn:
         return self.results_written > 0 or self.status is TurnStatus.COMPLETED
 
 
+class _BatchPass:
+    """One pass over pending batches, one page per turn.
+
+    A turn processes a page of the current batch. The batch keeps the next turn
+    while its pages are written; once it defers, completes or is interrupted,
+    the next turn goes to the next batch. A batch deferred on a paused model is
+    therefore not fetched again in the same pass.
+    """
+
+    def __init__(self, service: "LLMWorkerService", batch_ids: Iterable[UUID]):
+        self._service = service
+        self._remaining = deque(batch_ids)
+        self.wrote = False
+
+    @property
+    def done(self) -> bool:
+        return not self._remaining
+
+    def turn(self) -> BatchTurn:
+        batch_id = self._remaining[0]
+        turn = self._service.process_batch_page(batch_id)
+        if turn.wrote:
+            self.wrote = True
+        if turn.status is not TurnStatus.PAGE_WRITTEN:
+            self._remaining.popleft()
+        return turn
+
+
 @dataclass(frozen=True)
 class WorkerInfo:
     """What the worker publishes to llm_worker_info."""
@@ -115,19 +144,16 @@ class LLMWorkerService:
         while not self._should_stop:
             self._maybe_publish_worker_info()
             try:
-                wrote = False
                 pending = self._ch.get_pending_batches()
                 # Forget batches another worker completed.
                 self._started_batches.intersection_update(pending)
-                for batch_id in pending:
-                    if self._should_stop:
-                        break
-                    if self.process_single_batch(batch_id).wrote:
-                        wrote = True
+                batch_pass = _BatchPass(self, pending)
+                while not batch_pass.done and not self._should_stop:
+                    batch_pass.turn()
                 # Wait only when the pass wrote nothing: there was nothing to
                 # do, or every row was deferred, and polling again at once would
                 # refetch rows the backend is still throttling.
-                if not wrote:
+                if not batch_pass.wrote:
                     self._idle_wait()
             except ClickHouseError as exc:
                 logger.error("polling_error", extra=error_fields(exc))
