@@ -6,23 +6,32 @@ parallel, and writes results back.
 
 ## How it works
 
-The worker runs a continuous loop:
+The worker serves every **tenant** its ClickHouse user can reach: each database
+holding an `llm_batches` table that the user has grants on. A single-database
+install has one tenant. A shared worker has one per database it is granted, so
+adding a tenant is a `GRANT`, not a configuration change (see
+[Tenants](#tenants)).
 
-1. **Poll** -- query ClickHouse for batches in `pending` status, earliest
+The worker runs a continuous loop of passes:
+
+1. **Discover** -- list the tenants from the user's grants.
+2. **Poll** -- for each tenant, query its batches in `pending` status, earliest
    deadline first (see [Batch deadlines](#batch-deadlines)).
-2. **Process** -- for each batch, fetch unprocessed input rows in pages and
-   invoke the configured LLM provider in parallel (`ThreadPoolExecutor`, `MAX_WORKERS`).
-3. **Write** -- stream results back to ClickHouse in chunks of 50 rows, then
-   mark the batch `complete`. A batch with throttled rows stays `pending` until
-   a later pass finishes them (see [Throttling](#throttling)).
+3. **Process** -- tenants take turns, one page of input rows each, until every
+   tenant's pending batches are done or deferred. Each page invokes the
+   configured LLM provider in parallel (`ThreadPoolExecutor`, `MAX_WORKERS`).
+4. **Write** -- stream results back to the tenant's database in chunks of 50
+   rows, then mark the batch `complete`. A batch with throttled rows stays
+   `pending` until a later pass finishes them (see [Throttling](#throttling)).
 
 Reads are idempotent: rows already in `llm_results` are skipped, so the worker
 can safely recover from crashes mid-batch. An auth/permission failure from the
 provider triggers a batch-level abort to avoid burning retries on every remaining
 row.
 
-On startup the worker publishes its `(cloud, provider, capabilities)` to the
-`otel_traces.llm_worker_info` table. This is a **cross-service contract**:
+When it first serves a tenant, the worker publishes its
+`(cloud, provider, capabilities)` to that tenant's `llm_worker_info` table. This
+is a **cross-service contract**:
 
 - The monolith reads the cloud to resolve which cloud-native Claude model pool a
   deployment uses (`aws`→bedrock, `gcp`→vertex, `azure`→foundry) when a batch's
@@ -178,7 +187,29 @@ All settings come from environment variables.
 | `CH_PORT`      | `8123`      | ClickHouse HTTP port      |
 | `CH_USER`      | `default`   | ClickHouse user           |
 | `CH_PASSWORD`  | *(empty)*   | ClickHouse password       |
-| `CH_DATABASE`  | `default`   | ClickHouse database       |
+
+#### Tenants
+
+The worker doesn't take a database setting. It finds its tenants from the user's
+grants: every database with an `llm_batches` table the user can see. It reads
+`system.tables`, and when the server requires a grant for that, it checks each
+database `SHOW DATABASES` lists. Discovery runs at the start of every pass, so a
+tenant granted or revoked while the worker runs is picked up on the next pass.
+
+- **Isolation.** An error in one tenant's turn is logged as `tenant_error` and
+  sets that batch aside until its deadline passes and it is closed out. The
+  other tenants carry on. An authentication failure stops the worker.
+- **Logs.** Every log record written for a tenant carries its `database`. Each
+  pass logs `tenant_pass_completed`, and a change to the tenant set logs
+  `tenants_changed`.
+
+#### Upgrading from `CH_DATABASE`
+
+Earlier versions served the one database named by `CH_DATABASE`. The worker now
+ignores it and logs `ch_database_ignored` at startup when it is set. If the
+worker's user can see more than one database holding `llm_batches`, the worker
+now serves all of them. Restrict the user's grants to the databases it should
+serve before upgrading.
 
 ### LLM provider
 
@@ -276,8 +307,11 @@ regeneration workflow.
 ```
 src/llm_worker/
   config.py       -- environment-based configuration + provider selection
-  main.py         -- polling loop, batch orchestration, graceful shutdown
+  main.py         -- polling loop, tenant rotation, batch orchestration, graceful shutdown
+  tenants.py      -- tenant discovery from the user's grants, per-tenant clients
   executor.py     -- provider-agnostic thread pool, retry, throttle deferral, and result mapping
+  errors.py       -- content-free error fields for logs
+  call_context.py -- the tenant, batch and row each model call is for
   throttle.py     -- per-model pause shared by worker threads when a backend throttles
   contract.py     -- MC eval contract v1 types + input normalization
   providers/      -- pluggable LLM backends (bedrock, vertex, foundry)
