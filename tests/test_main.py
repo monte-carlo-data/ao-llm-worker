@@ -312,7 +312,7 @@ class TestDeferredRows:
         service = _make_service(ch_mock=ch, executor_mock=executor)
 
         assert service.process_single_batch(BATCH_1) == BatchTurn(
-            TurnStatus.DEFERRED, 2
+            TurnStatus.DEFERRED, deferred_rows=2, results_written=1
         )
 
     def test_page_deferred_by_a_stop_interrupts_the_turn(self):
@@ -331,7 +331,7 @@ class TestDeferredRows:
         executor.process_batch_iter.side_effect = page
 
         assert service.process_single_batch(BATCH_1) == BatchTurn(
-            TurnStatus.INTERRUPTED, 1
+            TurnStatus.INTERRUPTED, deferred_rows=1, results_written=1
         )
         ch.write_batch_status.assert_not_called()
 
@@ -343,7 +343,9 @@ class TestDeferredRows:
         executor.process_batch_iter.return_value = iter([self._complete(1)])
         service = _make_service(ch_mock=ch, executor_mock=executor)
 
-        assert service.process_single_batch(BATCH_1) == BatchTurn(TurnStatus.COMPLETED)
+        assert service.process_single_batch(BATCH_1) == BatchTurn(
+            TurnStatus.COMPLETED, results_written=1
+        )
 
 
 class TestIdleWait:
@@ -404,6 +406,71 @@ class TestIdleWait:
 
         assert calls[:2] == [("poll",), ("poll",)]
 
+    def test_does_not_wait_when_a_deferred_turn_wrote_results(self, mocker):
+        ch = MagicMock()
+        service, calls = self._service(
+            mocker,
+            ch,
+            [BatchTurn(TurnStatus.DEFERRED, deferred_rows=1, results_written=3)],
+        )
+
+        def poll():
+            calls.append(("poll",))
+            if len([c for c in calls if c[0] == "poll"]) > 1:
+                service.stop()
+                return []
+            return [BATCH_1]
+
+        ch.get_pending_batches.side_effect = poll
+
+        service.run()
+
+        assert calls[:2] == [("poll",), ("poll",)]
+
+    def test_pages_of_a_progressing_batch_do_not_wait(self, mocker):
+        stop_event = threading.Event()
+        waits = mocker.patch.object(stop_event, "wait", return_value=False)
+        ch = MagicMock()
+        ch.get_batch_rows.side_effect = [[MagicMock()], [MagicMock()], []]
+        ch.get_batch_counts.return_value = (2, 2, 0)
+        executor = MagicMock()
+        executor.process_batch_iter.side_effect = [
+            iter([_complete(1)]),
+            iter([_complete(2)]),
+        ]
+        service = LLMWorkerService(
+            ch, executor, 7, worker_info=WORKER_INFO, stop_event=stop_event
+        )
+
+        def poll():
+            if ch.get_pending_batches.call_count > 1:
+                service.stop()
+                return []
+            return [BATCH_1]
+
+        ch.get_pending_batches.side_effect = poll
+
+        service.run()
+
+        assert ch.write_results.call_count == 2
+        # The only wait is the idle one after the second, empty poll.
+        assert waits.call_count == 1
+
+    def test_forgets_started_batches_that_are_no_longer_pending(self, mocker):
+        ch = MagicMock()
+        service, _ = self._service(mocker, ch, [])
+        service._started_batches.update({BATCH_1, BATCH_2})
+
+        def poll():
+            service.stop()
+            return [BATCH_2]
+
+        ch.get_pending_batches.side_effect = poll
+
+        service.run()
+
+        assert service._started_batches == {BATCH_2}
+
     def test_waits_when_every_batch_in_a_pass_was_interrupted(self, mocker):
         ch = MagicMock()
         service, calls = self._service(mocker, ch, [BatchTurn(TurnStatus.INTERRUPTED)])
@@ -453,7 +520,7 @@ class TestStopBetweenPages:
         executor.process_batch_iter.side_effect = first_page
 
         assert service.process_single_batch(BATCH_1) == BatchTurn(
-            TurnStatus.INTERRUPTED
+            TurnStatus.INTERRUPTED, results_written=1
         )
         assert ch.get_batch_rows.call_count == 1
         ch.write_results.assert_called_once_with([result])
@@ -562,7 +629,7 @@ class TestProcessBatchPage:
 
         turn = service.process_batch_page(BATCH_1)
 
-        assert turn == BatchTurn(TurnStatus.DEFERRED, 1)
+        assert turn == BatchTurn(TurnStatus.DEFERRED, deferred_rows=1, results_written=1)
         ch.write_batch_status.assert_not_called()
 
     def test_stopping_worker_fetches_no_page(self):
