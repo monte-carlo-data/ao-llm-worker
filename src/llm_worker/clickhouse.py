@@ -108,6 +108,31 @@ class ClickHouseClient:
     def close(self) -> None:
         self._client.close()
 
+    def databases_with_table(self, table: str) -> list[str]:
+        """The databases holding ``table`` that this user can see."""
+        result = self._client.query(
+            """
+            SELECT DISTINCT database
+            FROM system.tables
+            WHERE name = {table:String}
+            ORDER BY database
+        """,
+            parameters={"table": table},
+        )
+        return [row[0] for row in result.result_rows]
+
+    def show_databases(self) -> list[str]:
+        return [row[0] for row in self._client.query("SHOW DATABASES").result_rows]
+
+    def table_exists(self, database: str, table: str) -> bool:
+        """Whether ``database.table`` exists. Raises access-denied (497) when the
+        user has no grant on it."""
+        result = self._client.query(
+            "EXISTS TABLE {database:Identifier}.{table:Identifier}",
+            parameters={"database": database, "table": table},
+        )
+        return bool(result.result_rows[0][0])
+
     def write_worker_info(
         self, cloud: str, provider: str, capabilities: Sequence[str]
     ) -> None:
