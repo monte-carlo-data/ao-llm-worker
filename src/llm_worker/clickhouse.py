@@ -61,6 +61,11 @@ class ClickHouseClient:
         else:
             raise ValueError("Either config or client must be provided")
 
+    @property
+    def database(self) -> str | None:
+        """The database this client reads and writes."""
+        return self._client.database
+
     def write_worker_info(
         self, cloud: str, provider: str, capabilities: Sequence[str]
     ) -> None:

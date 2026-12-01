@@ -323,7 +323,7 @@ class TestDeferredRows:
             BATCH_1, UUID(int=2), "model-1", reason=DeferralReason.STOPPING
         )
 
-        def page(rows):
+        def page(rows, database=None):
             service.stop()  # SIGTERM arrives while the page runs
             return iter([self._complete(1), stopping])
 
@@ -445,7 +445,7 @@ class TestStopBetweenPages:
         service = _make_service(ch_mock=ch, executor_mock=executor)
         result = LLMResult(BATCH_1, UUID(int=1), '{"output_text":"ok"}', "complete", "")
 
-        def first_page(rows):
+        def first_page(rows, database=None):
             service.stop()  # SIGTERM arrives while the first page runs
             return iter([result])
 
@@ -795,7 +795,7 @@ class TestWorkerInfoPublishing:
             [1000.0 + 1, 1000.0 + WORKER_INFO_REPUBLISH_SECONDS + 1]
         )
 
-        def process_page(rows):
+        def process_page(rows, database=None):
             # The second page finishes after the interval has elapsed.
             clock.return_value = next(page_finished_at)
             return iter(())

@@ -174,7 +174,7 @@ class LLMWorkerService:
                 extra={"batch_id": str(batch_id), "rows": len(rows)},
             )
             deferred_rows += self._write_results_in_chunks(
-                self._executor.process_batch_iter(rows)
+                self._executor.process_batch_iter(rows, database=self._ch.database)
             )
             self._maybe_publish_worker_info()
             # Deferred rows have no result, so the next page would fetch them
