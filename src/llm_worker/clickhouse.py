@@ -12,6 +12,10 @@ from llm_worker.config import ClickHouseConfig
 
 logger = logging.getLogger(__name__)
 
+# The deadline for a batch whose writer recorded no wait: the longest wait any
+# reader uses.
+DEFAULT_MAX_WAIT_SECONDS = 850
+
 
 @dataclass
 class LLMInput:
@@ -24,6 +28,26 @@ class LLMInput:
     # Seconds since the row was inserted, measured by ClickHouse when the row is
     # fetched, so the worker never compares its own clock with created_at.
     age_seconds: int = 0
+
+
+@dataclass(frozen=True)
+class PendingBatch:
+    """A pending batch and where it stands against its reader's deadline.
+
+    The deadline is the batch's ``created_at`` plus its ``max_wait_seconds``, or
+    plus ``DEFAULT_MAX_WAIT_SECONDS`` when it has none. Both are measured on
+    ClickHouse's clock.
+    """
+
+    batch_id: UUID
+    # Seconds since the deadline; negative before it.
+    seconds_past_deadline: int
+    # Whether the deadline came from the batch's own max_wait_seconds.
+    deadline_recorded: bool
+
+    @property
+    def past_deadline(self) -> bool:
+        return self.seconds_past_deadline > 0
 
 
 @dataclass
@@ -143,21 +167,44 @@ class ClickHouseClient:
             self._columns[key] = result.result_rows[0][0] > 0
         return self._columns[key]
 
-    def get_pending_batches(self) -> list[UUID]:
+    def get_pending_batches(self) -> list[PendingBatch]:
+        """Pending batches, earliest deadline first."""
+        if self._has_column("llm_batches", "max_wait_seconds"):
+            recorded_wait = "anyIf(max_wait_seconds, status = 'pending')"
+        else:
+            recorded_wait = "CAST(NULL, 'Nullable(UInt32)')"
         result = self._client.query(
             """
-            SELECT batch_id
+            SELECT
+                batch_id,
+                dateDiff('second', anyIf(created_at, status = 'pending'), now())
+                    - coalesce("""
+            + recorded_wait
+            + """, {default_max_wait:UInt32}) AS seconds_past_deadline,
+                """
+            + recorded_wait
+            + """ IS NOT NULL AS deadline_recorded
             FROM llm_batches
             GROUP BY batch_id
             HAVING
                 countIf(status = 'pending') > 0
                 AND countIf(status = 'complete') = 0
-            ORDER BY batch_id
+            ORDER BY seconds_past_deadline DESC, batch_id
             LIMIT {pending_batch_limit:UInt32}
         """,
-            parameters={"pending_batch_limit": self._pending_batch_limit},
+            parameters={
+                "default_max_wait": DEFAULT_MAX_WAIT_SECONDS,
+                "pending_batch_limit": self._pending_batch_limit,
+            },
         )
-        return [row[0] for row in result.result_rows]
+        return [
+            PendingBatch(
+                batch_id=row[0],
+                seconds_past_deadline=int(row[1]),
+                deadline_recorded=bool(row[2]),
+            )
+            for row in result.result_rows
+        ]
 
     def get_batch_rows(self, batch_id: UUID) -> list[LLMInput]:
         result = self._client.query(

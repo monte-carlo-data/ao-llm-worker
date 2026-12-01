@@ -8,7 +8,7 @@ from uuid import UUID
 import pytest
 from clickhouse_connect.driver.exceptions import ClickHouseError
 
-from llm_worker.clickhouse import LLMInput, LLMResult
+from llm_worker.clickhouse import LLMInput, LLMResult, PendingBatch
 from llm_worker.config import BedrockConfig
 from llm_worker.executor import BatchExecutor, Deferred, DeferralReason
 from llm_worker.main import (
@@ -27,6 +27,10 @@ BATCH_1 = UUID("00000000-0000-0000-0000-000000000001")
 BATCH_2 = UUID("00000000-0000-0000-0000-000000000002")
 BATCH_3 = UUID("00000000-0000-0000-0000-000000000003")
 WORKER_INFO = WorkerInfo("aws", "bedrock", ("output_format", "thinking"))
+
+
+def _pending(*batch_ids: UUID) -> list[PendingBatch]:
+    return [PendingBatch(b, -100, True) for b in batch_ids]
 
 
 def _make_service(ch_mock=None, executor_mock=None, poll_interval: float = 1):
@@ -76,7 +80,7 @@ class TestPollingLoop:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                return [BATCH_1]
+                return _pending(BATCH_1)
             signal.raise_signal(signal.SIGTERM)
             return []
 
@@ -118,7 +122,7 @@ class TestPollingLoop:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                return [BATCH_1, BATCH_2]
+                return _pending(BATCH_1, BATCH_2)
             signal.raise_signal(signal.SIGTERM)
             return []
 
@@ -170,7 +174,7 @@ class TestPollingLoop:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                return [BATCH_1]
+                return _pending(BATCH_1)
             if call_count >= 3:
                 signal.raise_signal(signal.SIGTERM)
             return []
@@ -185,7 +189,7 @@ class TestPollingLoop:
 
     def test_sigterm_stops_between_batches(self):
         ch = MagicMock()
-        ch.get_pending_batches.return_value = [BATCH_1, BATCH_2, BATCH_3]
+        ch.get_pending_batches.return_value = _pending(BATCH_1, BATCH_2, BATCH_3)
 
         def get_rows(batch_id):
             signal.raise_signal(signal.SIGTERM)
@@ -378,7 +382,7 @@ class TestIdleWait:
             if len([c for c in calls if c[0] == "poll"]) > 1:
                 service.stop()
                 return []
-            return [BATCH_1, BATCH_2]
+            return _pending(BATCH_1, BATCH_2)
 
         ch.get_pending_batches.side_effect = poll
 
@@ -399,7 +403,7 @@ class TestIdleWait:
             if len([c for c in calls if c[0] == "poll"]) > 1:
                 service.stop()
                 return []
-            return [BATCH_1, BATCH_2]
+            return _pending(BATCH_1, BATCH_2)
 
         ch.get_pending_batches.side_effect = poll
 
@@ -420,7 +424,7 @@ class TestIdleWait:
             if len([c for c in calls if c[0] == "poll"]) > 1:
                 service.stop()
                 return []
-            return [BATCH_1]
+            return _pending(BATCH_1)
 
         ch.get_pending_batches.side_effect = poll
 
@@ -447,7 +451,7 @@ class TestIdleWait:
             if ch.get_pending_batches.call_count > 1:
                 service.stop()
                 return []
-            return [BATCH_1]
+            return _pending(BATCH_1)
 
         ch.get_pending_batches.side_effect = poll
 
@@ -464,7 +468,7 @@ class TestIdleWait:
 
         def poll():
             service.stop()
-            return [BATCH_2]
+            return _pending(BATCH_2)
 
         ch.get_pending_batches.side_effect = poll
 
@@ -481,7 +485,7 @@ class TestIdleWait:
             if len([c for c in calls if c[0] == "poll"]) > 1:
                 service.stop()
                 return []
-            return [BATCH_1]
+            return _pending(BATCH_1)
 
         ch.get_pending_batches.side_effect = poll
 
@@ -956,7 +960,7 @@ class TestWorkerInfoPublishing:
 class TestPollLoopErrorHandling:
     def test_executor_exception_crashes_loop(self):
         ch = MagicMock()
-        ch.get_pending_batches.return_value = [BATCH_1]
+        ch.get_pending_batches.return_value = _pending(BATCH_1)
         ch.get_batch_rows.return_value = [MagicMock()]  # non-empty → reaches executor
         executor = MagicMock()
         executor.process_batch_iter.side_effect = RuntimeError("bug in executor")
@@ -987,7 +991,7 @@ class TestSigtermDuringThrottlePause:
             max_row_age_seconds=600,
         )
         ch = MagicMock()
-        ch.get_pending_batches.return_value = [BATCH_1]
+        ch.get_pending_batches.return_value = _pending(BATCH_1)
         ch.get_batch_rows.return_value = [
             LLMInput(BATCH_1, UUID(int=i), "model-1", "hello", "{}", "")
             for i in range(3)
@@ -1053,7 +1057,7 @@ class TestPassMovesPastAPausedBatch:
             if ch.get_pending_batches.call_count > 1:
                 service.stop()
                 return []
-            return [BATCH_1, BATCH_2]
+            return _pending(BATCH_1, BATCH_2)
 
         ch.get_pending_batches.side_effect = poll
 
