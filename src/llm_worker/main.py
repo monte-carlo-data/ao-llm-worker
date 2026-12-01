@@ -178,10 +178,11 @@ class TenantWorker:
         self._quarantined.add(batch_id)
 
     def _maybe_publish_worker_info(self) -> None:
-        """Publish the worker info at startup, then every WORKER_INFO_REPUBLISH_SECONDS.
+        """Publish the worker info to this tenant when the tenant is first served,
+        then every WORKER_INFO_REPUBLISH_SECONDS.
 
-        Called from the poll loop and between pages of a batch, so a long backlog
-        can't delay it. Best-effort: a failure is logged, retried after
+        Called at the start of each pass and between pages of a batch, so a long
+        backlog can't delay it. Best-effort: a failure is logged, retried after
         WORKER_INFO_RETRY_SECONDS, and never stops batch processing. A stopping
         worker doesn't publish.
         """

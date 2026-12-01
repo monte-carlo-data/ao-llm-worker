@@ -336,3 +336,64 @@ def test_alternating_tenants_attribute_each_model_call_to_its_own_tenant(caplog)
     for record in calls:
         expected = TENANT_A if UUID(record.batch_id) == BATCH_A else TENANT_B
         assert record.database == expected
+
+
+class TestWorkerInfoPerTenant:
+    @staticmethod
+    def _tenants(fetched: list) -> dict[str, _Tenant]:
+        return {
+            TENANT_A: _Tenant(TENANT_A, BATCH_A, 0, fetched),
+            TENANT_B: _Tenant(TENANT_B, BATCH_B, 0, fetched),
+        }
+
+    def test_each_tenant_publishes_on_its_first_pass_only(self, mocker):
+        clock = mocker.patch("llm_worker.main.time.monotonic", return_value=1000.0)
+        tenants = self._tenants([])
+        service, _ = _service(
+            [[TENANT_A], [TENANT_A, TENANT_B], [TENANT_A, TENANT_B]],
+            lambda d: tenants[d].client,
+            MagicMock(),
+            passes=3,
+        )
+
+        service.run()
+
+        assert clock.called
+        assert tenants[TENANT_A].client.write_worker_info.call_count == 1
+        assert tenants[TENANT_B].client.write_worker_info.call_count == 1
+
+    def test_one_tenants_failed_publish_retries_without_the_other(self, mocker):
+        # Each clock read is 31 s later: past the 30 s retry after a failure,
+        # far short of the 10 minute republish after a success.
+        ticks = iter(1000.0 + 31 * n for n in range(1000))
+        mocker.patch("llm_worker.main.time.monotonic", side_effect=lambda: next(ticks))
+        tenants = self._tenants([])
+        tenants[TENANT_A].client.write_worker_info.side_effect = [
+            _clickhouse_error(60),
+            None,
+        ]
+        service, _ = _service(
+            [[TENANT_A, TENANT_B]], lambda d: tenants[d].client, MagicMock(), passes=2
+        )
+
+        service.run()
+
+        assert tenants[TENANT_A].client.write_worker_info.call_count == 2
+        assert tenants[TENANT_B].client.write_worker_info.call_count == 1
+
+    def test_a_re_added_tenant_publishes_again(self):
+        fetched: list = []
+        built: list[_Tenant] = []
+
+        def connect(database: str) -> MagicMock:
+            tenant = _Tenant(database, BATCH_A, 0, fetched)
+            built.append(tenant)
+            return tenant.client
+
+        service, _ = _service(
+            [[TENANT_A], [], [TENANT_A]], connect, MagicMock(), passes=3
+        )
+
+        service.run()
+
+        assert [t.client.write_worker_info.call_count for t in built] == [1, 1]
