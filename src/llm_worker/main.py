@@ -21,6 +21,7 @@ from tenacity import (
 
 from llm_worker.clickhouse import ClickHouseClient, LLMResult
 from llm_worker.config import load_config
+from llm_worker.errors import error_fields
 from llm_worker.executor import BatchExecutor, Deferred, RowOutcome
 from llm_worker.providers import create_provider, load_provider_config
 from llm_worker.logging_setup import configure_logging
@@ -116,7 +117,7 @@ class LLMWorkerService:
                 if not progressed:
                     self._idle_wait()
             except ClickHouseError as exc:
-                logger.error("polling_error", extra={"error": str(exc)})
+                logger.error("polling_error", extra=error_fields(exc))
                 self._idle_wait()
 
         logger.info("worker_stopped")
@@ -144,7 +145,7 @@ class LLMWorkerService:
         try:
             self._ch.write_worker_info(info.cloud, info.provider, info.capabilities)
         except Exception as exc:  # noqa: BLE001 — best-effort metadata write
-            logger.warning("worker_info_write_failed", extra={"error": str(exc)})
+            logger.warning("worker_info_write_failed", extra=error_fields(exc))
             self._worker_info_next_at = now + WORKER_INFO_RETRY_SECONDS
             return
         self._worker_info_next_at = now + WORKER_INFO_REPUBLISH_SECONDS
@@ -274,9 +275,9 @@ class LLMWorkerService:
                     "attempt": state.attempt_number,
                     "max_attempts": RESULT_WRITE_MAX_ATTEMPTS,
                     "results": len(results),
-                    "error": str(state.outcome.exception())
-                    if state.outcome
-                    else "unknown",
+                    **error_fields(
+                        state.outcome.exception() if state.outcome else None
+                    ),
                 },
             ),
         )
@@ -303,9 +304,9 @@ class LLMWorkerService:
                     "batch_id": str(batch_id),
                     "attempt": state.attempt_number,
                     "max_attempts": BATCH_STATUS_WRITE_MAX_ATTEMPTS,
-                    "error": str(state.outcome.exception())
-                    if state.outcome
-                    else "unknown",
+                    **error_fields(
+                        state.outcome.exception() if state.outcome else None
+                    ),
                 },
             ),
         )
