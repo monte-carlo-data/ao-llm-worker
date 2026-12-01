@@ -229,6 +229,37 @@ def _sdk_status_error(client, status):
     return sdk._make_status_error("err", body=None, response=response)
 
 
+class TestRequestId:
+    def test_from_a_response(self, backend, mocker):
+        client = mocker.Mock()
+        message = _response([_text_block("done")])
+        message._request_id = "req_011"
+        client.messages.create.return_value = message
+
+        assert backend.make(client).complete(_req(backend)).request_id == "req_011"
+
+    def test_none_when_the_response_has_none(self, backend, mocker):
+        client = mocker.Mock()
+        client.messages.create.return_value = _response([_text_block("done")])
+
+        assert backend.make(client).complete(_req(backend)).request_id is None
+
+    def test_from_a_status_error(self, backend, mocker):
+        request = httpx.Request("POST", "https://anthropic.example.com")
+        response = httpx.Response(
+            500, request=request, headers={"request-id": "req_022"}
+        )
+        error = anthropic.InternalServerError("err", response=response, body=None)
+
+        assert backend.make(mocker.Mock()).error_request_id(error) == "req_022"
+
+    def test_none_for_an_error_without_one(self, backend, mocker):
+        provider = backend.make(mocker.Mock())
+
+        assert provider.error_request_id(_status_error(anthropic.InternalServerError, 500)) is None
+        assert provider.error_request_id(ValueError("bad")) is None
+
+
 class TestErrorCode:
     def test_uses_exception_class_name(self, backend, mocker):
         provider = backend.make(mocker.Mock())

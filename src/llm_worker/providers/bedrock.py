@@ -148,6 +148,7 @@ class BedrockProvider(LLMProvider):
             ),
             input_tokens=usage.get("inputTokens", 0),
             output_tokens=usage.get("outputTokens", 0),
+            request_id=_request_id(response),
         )
 
     def _resolve_profile(self, model: str) -> str:
@@ -193,12 +194,21 @@ class BedrockProvider(LLMProvider):
             return ErrorDisposition.RETRY
         return ErrorDisposition.FAIL_ROW
 
+    def error_request_id(self, exc: BaseException) -> str | None:
+        if isinstance(exc, ClientError):
+            return _request_id(exc.response)
+        return None
+
     def error_code(self, exc: BaseException) -> str:
         if isinstance(exc, ClientError):
             code = _error_code(exc)
             if code:
                 return code
         return super().error_code(exc)
+
+
+def _request_id(response) -> str | None:
+    return response.get("ResponseMetadata", {}).get("RequestId") or None
 
 
 def _is_temperature_rejection(exc: ClientError) -> bool:
