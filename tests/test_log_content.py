@@ -22,7 +22,8 @@ from llm_worker.errors import error_fields
 from llm_worker.executor import BatchExecutor
 from llm_worker.logging_setup import JSONFormatter
 from llm_worker import main
-from llm_worker.main import LLMWorkerService, WorkerInfo
+from tests.service_helpers import OneTenantService
+from llm_worker.main import WorkerInfo
 from llm_worker.providers.base import ErrorDisposition, LLMProvider, LLMResponse
 from llm_worker.providers.bedrock import BedrockProvider
 from llm_worker.throttle import ThrottleGate
@@ -133,10 +134,10 @@ class TestExecutorLogs:
         assert MARKER not in logged()
 
 
-def _service(ch: MagicMock) -> LLMWorkerService:
+def _service(ch: MagicMock) -> OneTenantService:
     executor = MagicMock()
     executor.process_batch_iter = MagicMock(return_value=iter(()))
-    return LLMWorkerService(
+    return OneTenantService(
         ch,
         executor,
         0.01,
@@ -146,7 +147,7 @@ def _service(ch: MagicMock) -> LLMWorkerService:
 
 
 class TestServiceLogs:
-    def test_polling_error(self, logged: Callable[[], str]) -> None:
+    def test_tenant_error(self, logged: Callable[[], str]) -> None:
         ch = MagicMock()
         service = _service(ch)
 
@@ -157,7 +158,7 @@ class TestServiceLogs:
         ch.get_pending_batches.side_effect = fail_then_stop
         service.run()
 
-        assert "polling_error" in logged()
+        assert "tenant_error" in logged()
         assert '"clickhouse_code": 60' in logged()
         assert MARKER not in logged()
 
