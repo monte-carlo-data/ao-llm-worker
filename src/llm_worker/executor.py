@@ -26,6 +26,7 @@ from tenacity import (
 
 from llm_worker.clickhouse import LLMInput, LLMResult
 from llm_worker.contract import ContractRequest, build_request, resolve_model_ref
+from llm_worker.errors import error_fields
 from llm_worker.providers.base import ErrorDisposition, LLMProvider
 from llm_worker.throttle import ThrottleGate
 
@@ -97,6 +98,14 @@ class BatchExecutor:
         # retry backoff. The worker's signal handler sets this same event.
         self._stop_event = stop_event
 
+    def _error_fields(self, exc: BaseException | None) -> dict[str, str | int]:
+        """Content-free log fields for a provider error: its type and the
+        provider's error code."""
+        fields = error_fields(exc)
+        if exc is not None:
+            fields["error_code"] = self._provider.error_code(exc)
+        return fields
+
     def _interruptible_sleep(self, seconds: float) -> None:
         self._stop_event.wait(seconds)
 
@@ -159,9 +168,9 @@ class BatchExecutor:
                 extra={
                     "attempt": state.attempt_number,
                     "model_id": request.model_id,
-                    "error": str(state.outcome.exception())
-                    if state.outcome
-                    else "unknown",
+                    **self._error_fields(
+                        state.outcome.exception() if state.outcome else None
+                    ),
                 },
             ),
         )
@@ -260,7 +269,7 @@ class BatchExecutor:
         except json.JSONDecodeError as e:
             logger.warning(
                 "row_invalid_json",
-                extra={"row_id": str(input_row.row_id), "error": str(e)},
+                extra={"row_id": str(input_row.row_id), **error_fields(e)},
             )
             return LLMResult(
                 batch_id=input_row.batch_id,
@@ -272,7 +281,7 @@ class BatchExecutor:
         except (KeyError, TypeError, AttributeError, ValueError) as e:
             logger.warning(
                 "row_invalid_contract",
-                extra={"row_id": str(input_row.row_id), "error": str(e)},
+                extra={"row_id": str(input_row.row_id), **error_fields(e)},
             )
             return LLMResult(
                 batch_id=input_row.batch_id,
@@ -327,14 +336,14 @@ class BatchExecutor:
                         "row_id": str(input_row.row_id),
                         "batch_id": str(input_row.batch_id),
                         "model_id": input_row.model_id,
-                        "error": str(e),
+                        **self._error_fields(e),
                     },
                 )
                 abort_event.set()
             else:
                 logger.error(
                     "row_failed",
-                    extra={"row_id": str(input_row.row_id), "error": str(e)},
+                    extra={"row_id": str(input_row.row_id), **self._error_fields(e)},
                 )
             return LLMResult(
                 batch_id=input_row.batch_id,
