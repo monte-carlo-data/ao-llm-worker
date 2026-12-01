@@ -21,6 +21,7 @@ from llm_worker.contract import build_request
 from llm_worker.errors import error_fields
 from llm_worker.executor import BatchExecutor
 from llm_worker.logging_setup import JSONFormatter
+from llm_worker import main
 from llm_worker.main import LLMWorkerService, WorkerInfo
 from llm_worker.providers.base import ErrorDisposition, LLMProvider, LLMResponse
 from llm_worker.providers.bedrock import BedrockProvider
@@ -215,3 +216,39 @@ def test_bedrock_stale_profile_fallback(logged: Callable[[], str]) -> None:
     assert "bedrock_inference_profile_invalid" in logged()
     assert '"error_code": "ResourceNotFoundException"' in logged()
     assert MARKER not in logged()
+
+
+def _raise_chained() -> None:
+    try:
+        raise KeyError(MARKER)
+    except KeyError as exc:
+        raise RuntimeError(MARKER) from exc
+
+
+class TestTracebacks:
+    def test_exc_info_keeps_types_and_frames_without_messages(
+        self, logged: Callable[[], str]
+    ) -> None:
+        try:
+            _raise_chained()
+        except RuntimeError:
+            logging.getLogger("llm_worker.test").exception("unexpected")
+
+        assert "builtins.KeyError" in logged()
+        assert "builtins.RuntimeError" in logged()
+        assert "_raise_chained" in logged()
+        assert MARKER not in logged()
+
+    def test_crash_logs_without_the_message_and_exits_non_zero(
+        self, logged: Callable[[], str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(main, "_run", _raise_chained)
+
+        with pytest.raises(SystemExit) as exit_info:
+            main.run()
+
+        assert exit_info.value.code == 1
+        assert "worker_crashed" in logged()
+        assert '"error_type": "RuntimeError"' in logged()
+        assert "_raise_chained" in logged()
+        assert MARKER not in logged()
