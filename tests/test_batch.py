@@ -10,7 +10,7 @@ from llm_worker.executor import BatchExecutor
 from llm_worker.main import (
     DEADLINE_PASSED_ERROR,
     BatchTurn,
-    LLMWorkerService,
+    TenantWorker,
     TurnStatus,
     WorkerInfo,
 )
@@ -109,7 +109,7 @@ def _make_service(ch_client, mock_boto, max_row_age_seconds=600):
         stop_event=stop_event,
         max_row_age_seconds=max_row_age_seconds,
     )
-    return LLMWorkerService(
+    return TenantWorker(
         ch_client,
         executor,
         poll_interval=1,

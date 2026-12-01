@@ -11,11 +11,11 @@ from clickhouse_connect.driver.exceptions import ClickHouseError
 from llm_worker.clickhouse import LLMInput, LLMResult, PendingBatch
 from llm_worker.config import BedrockConfig
 from llm_worker.executor import BatchExecutor, Deferred, DeferralReason
+from tests.service_helpers import OneTenantService
 from llm_worker.main import (
     WORKER_INFO_REPUBLISH_SECONDS,
     BatchTurn,
     WORKER_INFO_RETRY_SECONDS,
-    LLMWorkerService,
     TurnStatus,
     WorkerInfo,
     run,
@@ -38,7 +38,7 @@ def _make_service(ch_mock=None, executor_mock=None, poll_interval: float = 1):
     executor = executor_mock or MagicMock()
     if not hasattr(executor, "process_batch_iter"):
         executor.process_batch_iter = MagicMock(return_value=iter(()))
-    return LLMWorkerService(
+    return OneTenantService(
         ch,
         executor,
         poll_interval,
@@ -64,7 +64,7 @@ class TestSignalHandling:
 
     def test_signal_sets_shared_stop_event(self):
         stop_event = threading.Event()
-        service = LLMWorkerService(
+        service = OneTenantService(
             MagicMock(), MagicMock(), 1, worker_info=WORKER_INFO, stop_event=stop_event
         )
         service._handle_signal(signal.SIGTERM, None)
@@ -157,13 +157,24 @@ class TestPollingLoop:
 
         assert call_count >= 3
 
-    def test_reraises_unexpected_errors(self):
+    def test_an_unexpected_error_starting_a_pass_is_isolated(self, caplog):
+        caplog.set_level(logging.INFO, logger="llm_worker.main")
         ch = MagicMock()
-        ch.get_pending_batches.side_effect = RuntimeError("bug")
-        service = _make_service(ch_mock=ch, poll_interval=0.1)
+        service = _make_service(ch_mock=ch, poll_interval=0.01)
 
-        with pytest.raises(RuntimeError, match="bug"):
-            service.run()
+        def get_pending():
+            if ch.get_pending_batches.call_count >= 2:
+                service.stop()
+            raise RuntimeError("bug")
+
+        ch.get_pending_batches.side_effect = get_pending
+
+        service.run()
+
+        errors = [r for r in caplog.records if r.getMessage() == "tenant_error"]
+        assert len(errors) == 2
+        assert errors[0].database == "tenant_a"
+        assert errors[0].error_type == "RuntimeError"
 
     def test_continues_after_error_during_batch(self):
         ch = MagicMock()
@@ -363,10 +374,10 @@ class TestIdleWait:
             return False
 
         mocker.patch.object(stop_event, "wait", side_effect=record_wait)
-        service = LLMWorkerService(
+        service = OneTenantService(
             ch, MagicMock(), 7, worker_info=WORKER_INFO, stop_event=stop_event
         )
-        mocker.patch.object(service, "process_batch_page", side_effect=turns)
+        mocker.patch.object(service.tenant, "process_batch_page", side_effect=turns)
         return service, calls
 
     def test_waits_when_every_batch_in_a_pass_deferred(self, mocker):
@@ -443,7 +454,7 @@ class TestIdleWait:
             iter([_complete(1)]),
             iter([_complete(2)]),
         ]
-        service = LLMWorkerService(
+        service = OneTenantService(
             ch, executor, 7, worker_info=WORKER_INFO, stop_event=stop_event
         )
 
@@ -958,19 +969,40 @@ class TestWorkerInfoPublishing:
 
 
 class TestPollLoopErrorHandling:
-    def test_executor_exception_crashes_loop(self):
+    def test_a_batch_whose_turn_raises_is_quarantined(self, caplog):
+        caplog.set_level(logging.INFO, logger="llm_worker.main")
         ch = MagicMock()
-        ch.get_pending_batches.return_value = _pending(BATCH_1)
-        ch.get_batch_rows.return_value = [MagicMock()]  # non-empty → reaches executor
+        ch.get_batch_rows.side_effect = lambda batch_id: (
+            [MagicMock()] if batch_id == BATCH_1 or not ch.write_results.called else []
+        )
+        ch.get_batch_counts.return_value = (1, 1, 0)
         executor = MagicMock()
-        executor.process_batch_iter.side_effect = RuntimeError("bug in executor")
-        service = _make_service(ch_mock=ch, executor_mock=executor)
 
-        # The poll loop only swallows ClickHouseError (its own I/O). An unexpected
-        # exception from the executor must propagate and crash the loop so the pod
-        # restarts, rather than being silently swallowed and spun on.
-        with pytest.raises(RuntimeError, match="bug in executor"):
-            service.run()
+        def process(rows, database=None):
+            if ch.get_batch_rows.call_args.args[0] == BATCH_1:
+                raise RuntimeError("bug in executor")
+            return iter([_complete(2)])
+
+        executor.process_batch_iter.side_effect = process
+        service = _make_service(ch_mock=ch, executor_mock=executor, poll_interval=0.01)
+
+        def poll():
+            if ch.get_pending_batches.call_count > 2:
+                service.stop()
+            return _pending(BATCH_1, BATCH_2)
+
+        ch.get_pending_batches.side_effect = poll
+
+        service.run()
+
+        # Batch 1 raised once and was then skipped; batch 2 completed.
+        fetched = [c.args[0] for c in ch.get_batch_rows.call_args_list]
+        assert fetched.count(BATCH_1) == 1
+        assert {c.args[0] for c in ch.write_batch_status.call_args_list} == {BATCH_2}
+        (error,) = [r for r in caplog.records if r.getMessage() == "tenant_error"]
+        assert error.batch_id == str(BATCH_1)
+        assert error.error_type == "RuntimeError"
+        assert "bug in executor" not in caplog.text
 
 
 class TestSigtermDuringThrottlePause:
@@ -999,7 +1031,7 @@ class TestSigtermDuringThrottlePause:
         ch.get_batch_counts.return_value = (3, 0, 0)
         # A short poll interval: the timer raises SIGTERM on its own thread, which
         # doesn't interrupt the main thread's idle wait.
-        service = LLMWorkerService(
+        service = OneTenantService(
             ch, executor, 0.05, worker_info=WORKER_INFO, stop_event=stop_event
         )
         timer = threading.Timer(0.2, signal.raise_signal, [signal.SIGTERM])
@@ -1049,7 +1081,7 @@ class TestPassMovesPastAPausedBatch:
         ch = MagicMock()
         ch.get_batch_rows.side_effect = get_batch_rows
         ch.get_batch_counts.return_value = (2, 2, 0)
-        service = LLMWorkerService(
+        service = OneTenantService(
             ch, executor, 30, worker_info=WORKER_INFO, stop_event=stop_event
         )
 
@@ -1097,7 +1129,7 @@ class TestDeadlineCloseOut:
         ch = MagicMock()
         ch.get_batch_rows.return_value = []
         ch.get_batch_counts.return_value = (0, 0, 0)
-        service = LLMWorkerService(
+        service = OneTenantService(
             ch,
             MagicMock(),
             1,

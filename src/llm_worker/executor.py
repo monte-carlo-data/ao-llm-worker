@@ -28,6 +28,7 @@ from llm_worker.call_context import CallContext, call_context
 from llm_worker.clickhouse import LLMInput, LLMResult
 from llm_worker.contract import ContractRequest, build_request, resolve_model_ref
 from llm_worker.errors import error_fields
+from llm_worker.logging_setup import database_log_context
 from llm_worker.providers.base import ErrorDisposition, LLMProvider
 from llm_worker.throttle import ThrottleGate
 
@@ -251,6 +252,17 @@ class BatchExecutor:
         fetched (default: now), so the row's age grows as the worker holds it.
         ``database`` is the tenant database the row came from, for attributing
         its model calls in logs."""
+        # Pool threads don't inherit the caller's log context, so set it here.
+        with database_log_context(database):
+            return self._invoke(input_row, abort_event, received_at, database)
+
+    def _invoke(
+        self,
+        input_row: LLMInput,
+        abort_event: threading.Event | None,
+        received_at: float | None,
+        database: str | None,
+    ) -> RowOutcome:
         if received_at is None:
             received_at = self._gate.now()
 

@@ -16,7 +16,7 @@ from botocore.exceptions import ClientError
 from llm_worker.clickhouse import LLMInput
 from llm_worker.config import BedrockConfig
 from llm_worker.executor import BatchExecutor
-from llm_worker.main import LLMWorkerService, WorkerInfo
+from llm_worker.main import TenantWorker, WorkerInfo
 from llm_worker.providers.bedrock import BedrockProvider
 from llm_worker.throttle import ThrottleGate
 
@@ -148,7 +148,7 @@ def test_the_service_passes_its_database() -> None:
     ch.get_batch_counts.return_value = (1, 1, 0)
     executor = MagicMock()
     executor.process_batch_iter.return_value = iter(())
-    service = LLMWorkerService(
+    service = TenantWorker(
         ch,
         executor,
         0.01,
