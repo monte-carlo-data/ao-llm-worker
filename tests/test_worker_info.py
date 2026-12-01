@@ -69,3 +69,38 @@ def test_every_write_sends_a_new_deduplication_token():
         ]
         assert len(set(tokens)) == 2
         assert all(tokens)
+
+
+class TestColumnCheckCache:
+    @staticmethod
+    def _client(*column_counts: int) -> tuple[ClickHouseClient, MagicMock]:
+        raw = MagicMock()
+        raw.query.side_effect = [
+            MagicMock(result_rows=[[count]]) for count in column_counts
+        ]
+        return ClickHouseClient(client=raw), raw
+
+    def test_each_column_is_checked_once(self):
+        ch, raw = self._client(1, 0)
+
+        assert ch._has_column("llm_batches", "max_wait_seconds") is True
+        assert ch._has_column("llm_batches", "max_wait_seconds") is True
+        assert ch._has_column("llm_batches", "other") is False
+        assert ch._has_column("llm_batches", "other") is False
+
+        assert raw.query.call_count == 2
+        assert raw.query.call_args_list[0].kwargs["parameters"] == {
+            "table": "llm_batches",
+            "column": "max_wait_seconds",
+        }
+
+    def test_writing_the_worker_info_refreshes_the_checks(self):
+        # max_wait_seconds is missing, then a migration adds it; the republish
+        # checks llm_worker_info's column, then max_wait_seconds is checked again.
+        ch, raw = self._client(0, 1, 1)
+
+        assert ch._has_column("llm_batches", "max_wait_seconds") is False
+        ch.write_worker_info("aws", "bedrock", CAPABILITIES)
+        assert ch._has_column("llm_batches", "max_wait_seconds") is True
+
+        assert raw.query.call_count == 3

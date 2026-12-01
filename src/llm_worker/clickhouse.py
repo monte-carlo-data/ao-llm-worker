@@ -46,6 +46,9 @@ class ClickHouseClient:
         self._pending_batch_limit = pending_batch_limit
         self._batch_page_size = batch_page_size
         self._warned_no_capabilities_column = False
+        # Whether each (table, column) exists, cached because schema changes are
+        # rare. Cleared each time the worker info is written.
+        self._columns: dict[tuple[str, str], bool] = {}
         if client:
             self._client = client
         elif config:
@@ -85,8 +88,12 @@ class ClickHouseClient:
         without the token a republish couldn't replace a newer row written by
         something else, such as an older chart's schema job.
         """
+        # The worker info is republished on a schedule, and that schedule also
+        # refreshes the column checks, so a column added by a schema migration
+        # is picked up without a restart.
+        self._columns.clear()
         settings = {"async_insert": 0, "insert_deduplication_token": str(uuid4())}
-        if self._has_capabilities_column():
+        if self._has_column("llm_worker_info", "capabilities"):
             self._client.insert(
                 "llm_worker_info",
                 [[cloud, provider, list(capabilities)]],
@@ -115,19 +122,26 @@ class ClickHouseClient:
             self._warned_no_capabilities_column = True
             logger.warning("worker_info_written_without_capabilities", extra=extra)
 
-    def _has_capabilities_column(self) -> bool:
-        # Checked up front, not by parsing an insert error: the chart's schema Job
-        # and the worker roll out together, so the column can still be missing.
-        result = self._client.query(
-            """
-            SELECT count()
-            FROM system.columns
-            WHERE database = currentDatabase()
-              AND table = 'llm_worker_info'
-              AND name = 'capabilities'
+    def _has_column(self, table: str, column: str) -> bool:
+        """Whether ``table`` in this client's database has ``column``.
+
+        Checked up front, not by parsing an error: the chart's schema Job and the
+        worker roll out together, so a new column can still be missing.
         """
-        )
-        return result.result_rows[0][0] > 0
+        key = (table, column)
+        if key not in self._columns:
+            result = self._client.query(
+                """
+                SELECT count()
+                FROM system.columns
+                WHERE database = currentDatabase()
+                  AND table = {table:String}
+                  AND name = {column:String}
+            """,
+                parameters={"table": table, "column": column},
+            )
+            self._columns[key] = result.result_rows[0][0] > 0
+        return self._columns[key]
 
     def get_pending_batches(self) -> list[UUID]:
         result = self._client.query(
