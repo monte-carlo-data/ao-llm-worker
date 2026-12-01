@@ -293,7 +293,7 @@ class TestThrottledBatches:
             TurnStatus.DEFERRED, 2
         )
         assert _get_results(ch_client, BATCH_1) == []
-        assert BATCH_1 in ch_client.get_pending_batches()
+        assert BATCH_1 in [p.batch_id for p in ch_client.get_pending_batches()]
 
         # The backend recovers: the next turn completes every row.
         throttled = False
@@ -305,7 +305,7 @@ class TestThrottledBatches:
         results = _get_results(ch_client, BATCH_1)
         assert [r[3] for r in results] == ["complete", "complete"]
         assert _get_batch_status(ch_client, BATCH_1) == ("complete", 2, 2, 0)
-        assert BATCH_1 not in ch_client.get_pending_batches()
+        assert BATCH_1 not in [p.batch_id for p in ch_client.get_pending_batches()]
 
     def test_throttled_row_past_the_age_limit_fails(self, ch_client, mocker):
         _insert_aged_input(ch_client, BATCH_1, ROW_1, minutes_old=20)

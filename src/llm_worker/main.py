@@ -144,7 +144,7 @@ class LLMWorkerService:
         while not self._should_stop:
             self._maybe_publish_worker_info()
             try:
-                pending = self._ch.get_pending_batches()
+                pending = [p.batch_id for p in self._ch.get_pending_batches()]
                 # Forget batches another worker completed.
                 self._started_batches.intersection_update(pending)
                 batch_pass = _BatchPass(self, pending)

@@ -76,19 +76,47 @@ class TestWriteWorkerInfo:
         assert result.result_rows[0][0] == 1
 
 
+def _pending_ids(ch_client) -> list[UUID]:
+    return [p.batch_id for p in ch_client.get_pending_batches()]
+
+
+def _insert_pending_at(ch_client, batch_id, seconds_ago, max_wait_seconds=None):
+    """Insert a pending row created ``seconds_ago`` on ClickHouse's clock."""
+    columns = "batch_id, status, created_at"
+    values = f"'{batch_id}', 'pending', now() - {seconds_ago}"
+    if max_wait_seconds is not None:
+        columns += ", max_wait_seconds"
+        values += f", {max_wait_seconds}"
+    ch_client._client.command(f"INSERT INTO llm_batches ({columns}) VALUES ({values})")
+
+
+@pytest.fixture
+def wait_column(ch_client):
+    """Add llm_batches.max_wait_seconds for one test, as a newer schema has it."""
+    ch_client._client.command(
+        "ALTER TABLE llm_batches ADD COLUMN IF NOT EXISTS"
+        " max_wait_seconds Nullable(UInt32)"
+    )
+    ch_client._columns.clear()
+    yield
+    ch_client._client.command(
+        "ALTER TABLE llm_batches DROP COLUMN IF EXISTS max_wait_seconds"
+    )
+    ch_client._columns.clear()
+
+
 class TestGetPendingBatches:
     def test_no_pending_batches(self, ch_client):
         assert ch_client.get_pending_batches() == []
 
     def test_one_pending_batch(self, ch_client):
         _insert_pending_batch(ch_client, BATCH_1)
-        assert ch_client.get_pending_batches() == [BATCH_1]
+        assert _pending_ids(ch_client) == [BATCH_1]
 
     def test_multiple_pending_batches(self, ch_client):
         _insert_pending_batch(ch_client, BATCH_1)
         _insert_pending_batch(ch_client, BATCH_2)
-        result = ch_client.get_pending_batches()
-        assert sorted(result) == sorted([BATCH_1, BATCH_2])
+        assert sorted(_pending_ids(ch_client)) == sorted([BATCH_1, BATCH_2])
 
     def test_completed_batch_not_returned(self, ch_client):
         _insert_pending_batch(ch_client, BATCH_1)
@@ -97,6 +125,53 @@ class TestGetPendingBatches:
 
     def test_batch_without_pending_status_not_returned(self, ch_client):
         _insert_input(ch_client, BATCH_1, ROW_1)
+        assert ch_client.get_pending_batches() == []
+
+
+class TestPendingBatchDeadlines:
+    def test_earliest_deadline_first_across_waits(self, ch_client, wait_column):
+        span, monitor, older_monitor = uuid4(), uuid4(), uuid4()
+        # Deadlines: span sample in 140 s, monitor in 750 s, older monitor in 50 s.
+        _insert_pending_at(ch_client, span, 100, max_wait_seconds=240)
+        _insert_pending_at(ch_client, monitor, 100, max_wait_seconds=850)
+        _insert_pending_at(ch_client, older_monitor, 800, max_wait_seconds=850)
+
+        pending = ch_client.get_pending_batches()
+
+        assert [p.batch_id for p in pending] == [older_monitor, span, monitor]
+        assert [p.deadline_recorded for p in pending] == [True, True, True]
+        assert not any(p.past_deadline for p in pending)
+
+    def test_past_deadline_on_clickhouse_clock(self, ch_client, wait_column):
+        _insert_pending_at(ch_client, BATCH_1, 300, max_wait_seconds=240)
+
+        (pending,) = ch_client.get_pending_batches()
+
+        assert pending.past_deadline
+        assert 59 <= pending.seconds_past_deadline <= 65
+
+    def test_null_wait_falls_back_to_the_default(self, ch_client, wait_column):
+        _insert_pending_at(ch_client, BATCH_1, 100)
+
+        (pending,) = ch_client.get_pending_batches()
+
+        assert pending.deadline_recorded is False
+        assert -755 <= pending.seconds_past_deadline <= -745
+
+    def test_schema_without_the_column_uses_the_default(self, ch_client):
+        _insert_pending_at(ch_client, BATCH_1, 900)
+        _insert_pending_at(ch_client, BATCH_2, 100)
+
+        pending = ch_client.get_pending_batches()
+
+        assert [p.batch_id for p in pending] == [BATCH_1, BATCH_2]
+        assert pending[0].past_deadline
+        assert not any(p.deadline_recorded for p in pending)
+
+    def test_completed_batch_is_excluded(self, ch_client, wait_column):
+        _insert_pending_at(ch_client, BATCH_1, 300, max_wait_seconds=240)
+        ch_client.write_batch_status(BATCH_1, "complete")
+
         assert ch_client.get_pending_batches() == []
 
 

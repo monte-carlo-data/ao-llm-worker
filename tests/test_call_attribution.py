@@ -144,7 +144,6 @@ def test_every_call_is_attributed_to_its_own_row(
 def test_the_service_passes_its_database() -> None:
     ch = MagicMock()
     ch.database = DATABASE
-    ch.get_pending_batches.return_value = [BATCH]
     ch.get_batch_rows.side_effect = [_inputs()[:1], []]
     ch.get_batch_counts.return_value = (1, 1, 0)
     executor = MagicMock()
