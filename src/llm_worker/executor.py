@@ -48,10 +48,15 @@ class _Aborted(Exception):
     """Raised inside a call attempt when another row has aborted the batch."""
 
 
+class _Paused(Exception):
+    """Raised inside a call attempt when the row's model is paused."""
+
+
 class DeferralReason(Enum):
     """Why a row was left without a result."""
 
     THROTTLED = "throttled"
+    MODEL_PAUSED = "model_paused"
     STOPPING = "stopping"
 
 
@@ -113,21 +118,21 @@ class BatchExecutor:
     def _call_through_gate(
         self, request: ContractRequest, abort_event: threading.Event | None
     ):
-        """One call attempt: wait out the model's pause, call the provider, and
-        report the outcome to the gate."""
+        """One call attempt: defer if the model is paused, otherwise call the
+        provider and report the outcome to the gate."""
         # Keyed on the resolved model, so prefixed and bare ids for the same
         # model share one pause, as they share one quota.
         model_id = resolve_model_ref(request.model_id)
         # A stopping worker starts no new calls, leaving the row for the next
-        # one, and an aborted batch makes no more calls. Either one also wakes a
-        # row waiting out a pause.
-        wake_events = [self._stop_event]
-        if abort_event is not None:
-            wake_events.append(abort_event)
-        if not self._gate.wait(model_id, *wake_events):
-            if self._stop_event.is_set():
-                raise _Stopped()
+        # one, and an aborted batch makes no more calls.
+        if self._stop_event.is_set():
+            raise _Stopped()
+        if abort_event is not None and abort_event.is_set():
             raise _Aborted()
+        # A row for a paused model is deferred rather than held, so the thread
+        # moves on to rows for other models.
+        if self._gate.remaining_pause(model_id) > 0:
+            raise _Paused()
         started_at = self._gate.now()
         try:
             response = self._provider.complete(request)
@@ -155,7 +160,7 @@ class BatchExecutor:
             # never use up its retry budget.
             retry=retry_if_exception(
                 lambda exc: (
-                    not isinstance(exc, (_Stopped, _Aborted))
+                    not isinstance(exc, (_Stopped, _Aborted, _Paused))
                     and self._provider.classify_error(exc) == ErrorDisposition.RETRY
                 )
             ),
@@ -321,6 +326,9 @@ class BatchExecutor:
         except _Stopped:
             # Stopping (during a pause or a retry backoff): defer, don't fail.
             return self._deferred(input_row, DeferralReason.STOPPING)
+        except _Paused:
+            # Never failed for its age: the row hasn't had a call yet.
+            return self._deferred(input_row, DeferralReason.MODEL_PAUSED)
         except _Aborted:
             return self._aborted_result(input_row)
         except Exception as e:

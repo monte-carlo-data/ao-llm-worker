@@ -827,9 +827,9 @@ class TestPollLoopErrorHandling:
 
 
 class TestSigtermDuringThrottlePause:
-    def test_sigterm_stops_promptly_and_defers_waiting_rows(self):
-        """Real executor and gate: rows waiting out a long pause are deferred,
-        not failed, and run() returns promptly after SIGTERM."""
+    def test_sigterm_during_a_pause_stops_promptly_without_calls(self):
+        """Real executor and gate: rows for a paused model are deferred, not
+        failed or called, and run() returns promptly after SIGTERM."""
         stop_event = threading.Event()
         gate = ThrottleGate(30.0, 30.0)
         gate.on_throttle("model-1", call_started_at=gate.now())
@@ -850,8 +850,10 @@ class TestSigtermDuringThrottlePause:
             for i in range(3)
         ]
         ch.get_batch_counts.return_value = (3, 0, 0)
+        # A short poll interval: the timer raises SIGTERM on its own thread, which
+        # doesn't interrupt the main thread's idle wait.
         service = LLMWorkerService(
-            ch, executor, 30, worker_info=WORKER_INFO, stop_event=stop_event
+            ch, executor, 0.05, worker_info=WORKER_INFO, stop_event=stop_event
         )
         timer = threading.Timer(0.2, signal.raise_signal, [signal.SIGTERM])
 
