@@ -1069,3 +1069,43 @@ class TestPassMovesPastAPausedBatch:
         written = [r.row_id for c in ch.write_results.call_args_list for r in c.args[0]]
         assert written == [UUID(int=2), UUID(int=3)]
         ch.write_batch_status.assert_called_once_with(BATCH_2, "complete", 2, 2, 0)
+
+
+class TestDeadlineCloseOut:
+    def test_logs_the_close_out_and_skips_the_executor(self, caplog):
+        caplog.set_level(logging.INFO, logger="llm_worker.main")
+        ch = MagicMock()
+        ch.database = "tenant_a"
+        ch.fail_remaining_rows.return_value = 2
+        ch.get_batch_counts.return_value = (3, 1, 2)
+        executor = MagicMock()
+        service = _make_service(ch_mock=ch, executor_mock=executor)
+
+        turn = service.take_turn(PendingBatch(BATCH_1, 500, False))
+
+        assert turn == BatchTurn(TurnStatus.COMPLETED, results_written=2)
+        executor.process_batch_iter.assert_not_called()
+        ch.get_batch_rows.assert_not_called()
+        (record,) = [r for r in caplog.records if r.getMessage() == "batch_deadline_passed"]
+        assert record.database == "tenant_a"
+        assert record.batch_id == str(BATCH_1)
+        assert record.rows_closed == 2
+        assert record.deadline_source == "default"
+        assert record.seconds_past_deadline == 500
+
+    def test_grace_is_configurable(self):
+        ch = MagicMock()
+        ch.get_batch_rows.return_value = []
+        ch.get_batch_counts.return_value = (0, 0, 0)
+        service = LLMWorkerService(
+            ch,
+            MagicMock(),
+            1,
+            worker_info=WORKER_INFO,
+            stop_event=threading.Event(),
+            deadline_grace_seconds=600,
+        )
+
+        service.take_turn(PendingBatch(BATCH_1, 500, True))
+
+        ch.fail_remaining_rows.assert_not_called()

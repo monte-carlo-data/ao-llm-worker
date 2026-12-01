@@ -254,6 +254,27 @@ class ClickHouseClient:
         )
         logger.info("results_written", extra={"count": len(results)})
 
+    def fail_remaining_rows(self, batch_id: UUID, error: str) -> int:
+        """Write a failed result with ``error`` for every row of the batch that
+        has none, in one statement, and return how many were written. Running it
+        again writes nothing."""
+        summary = self._client.command(
+            """
+            INSERT INTO llm_results (batch_id, row_id, response, status, error)
+            SELECT batch_id, row_id, '', 'failed', {error:String}
+            FROM llm_inputs
+            WHERE batch_id = {batch_id:UUID}
+              AND row_id NOT IN (
+                  SELECT row_id
+                  FROM llm_results
+                  WHERE batch_id = {batch_id:UUID}
+              )
+        """,
+            parameters={"batch_id": batch_id, "error": error},
+            settings={"async_insert": 0},
+        )
+        return int(getattr(summary, "written_rows", 0))
+
     def get_batch_counts(self, batch_id: UUID) -> tuple[int, int, int]:
         result = self._client.query(
             """
