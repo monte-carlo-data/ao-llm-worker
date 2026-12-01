@@ -12,6 +12,9 @@ DEFAULT_MAX_WORKERS = 20
 DEFAULT_THROTTLE_PAUSE_MIN_SECONDS = 1.0
 DEFAULT_THROTTLE_PAUSE_MAX_SECONDS = 60.0
 DEFAULT_THROTTLE_MAX_ROW_AGE_SECONDS = 600
+# How long past a batch's deadline the worker waits before closing it out. Readers
+# can poll a little past the wait they record.
+DEFAULT_DEADLINE_GRACE_SECONDS = 120
 
 
 @dataclass(frozen=True)
@@ -81,6 +84,7 @@ class ServiceConfig:
     throttle_pause_max_seconds: float
     # See BatchExecutor for how the row-age limit applies.
     throttle_max_row_age_seconds: int
+    deadline_grace_seconds: int = DEFAULT_DEADLINE_GRACE_SECONDS
 
 
 def _parse_env_int(name: str, default: str, *, min_val: int = 1) -> int:
@@ -212,4 +216,7 @@ def load_config() -> ServiceConfig:
         throttle_pause_min_seconds=pause_min,
         throttle_pause_max_seconds=pause_max,
         throttle_max_row_age_seconds=max_row_age,
+        deadline_grace_seconds=_parse_env_int(
+            "DEADLINE_GRACE_SECONDS", str(DEFAULT_DEADLINE_GRACE_SECONDS), min_val=0
+        ),
     )

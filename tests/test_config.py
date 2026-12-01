@@ -21,6 +21,19 @@ def test_load_config_defaults():
     assert config.throttle_pause_min_seconds == 1
     assert config.throttle_pause_max_seconds == 60
     assert config.throttle_max_row_age_seconds == 600
+    assert config.deadline_grace_seconds == 120
+
+
+@pytest.mark.parametrize("grace", ["0", "300"])
+def test_deadline_grace_from_env(monkeypatch, grace):
+    monkeypatch.setenv("DEADLINE_GRACE_SECONDS", grace)
+    assert load_config().deadline_grace_seconds == int(grace)
+
+
+def test_negative_deadline_grace_raises(monkeypatch):
+    monkeypatch.setenv("DEADLINE_GRACE_SECONDS", "-1")
+    with pytest.raises(ValueError, match="DEADLINE_GRACE_SECONDS"):
+        load_config()
 
 
 def test_throttle_settings_from_env(monkeypatch):

@@ -21,8 +21,8 @@ from tenacity import (
     wait_exponential,
 )
 
-from llm_worker.clickhouse import ClickHouseClient, LLMResult
-from llm_worker.config import load_config
+from llm_worker.clickhouse import ClickHouseClient, LLMResult, PendingBatch
+from llm_worker.config import DEFAULT_DEADLINE_GRACE_SECONDS, load_config
 from llm_worker.errors import error_fields
 from llm_worker.executor import BatchExecutor, Deferred, RowOutcome
 from llm_worker.providers import create_provider, load_provider_config
@@ -41,6 +41,8 @@ BATCH_STATUS_WRITE_MAX_ATTEMPTS = 3
 WORKER_INFO_REPUBLISH_SECONDS = 600
 # A failed write, such as at startup before ClickHouse is reachable, retries sooner.
 WORKER_INFO_RETRY_SECONDS = 30
+# The result error for a row whose batch passed its deadline before the row ran.
+DEADLINE_PASSED_ERROR = "deadline passed before the row was evaluated"
 
 
 class TurnStatus(Enum):
@@ -84,9 +86,11 @@ class _BatchPass:
     therefore not fetched again in the same pass.
     """
 
-    def __init__(self, service: "LLMWorkerService", batch_ids: Iterable[UUID]):
+    def __init__(
+        self, service: "LLMWorkerService", batches: Iterable[PendingBatch]
+    ):
         self._service = service
-        self._remaining = deque(batch_ids)
+        self._remaining = deque(batches)
         self.wrote = False
 
     @property
@@ -94,8 +98,7 @@ class _BatchPass:
         return not self._remaining
 
     def turn(self) -> BatchTurn:
-        batch_id = self._remaining[0]
-        turn = self._service.process_batch_page(batch_id)
+        turn = self._service.take_turn(self._remaining[0])
         if turn.wrote:
             self.wrote = True
         if turn.status is not TurnStatus.PAGE_WRITTEN:
@@ -121,6 +124,7 @@ class LLMWorkerService:
         *,
         worker_info: WorkerInfo,
         stop_event: threading.Event,
+        deadline_grace_seconds: int = DEFAULT_DEADLINE_GRACE_SECONDS,
     ):
         self._ch = ch
         self._executor = executor
@@ -132,6 +136,7 @@ class LLMWorkerService:
         self._worker_info_next_at: float | None = None
         # Batches this worker has fetched rows for and not yet completed.
         self._started_batches: set[UUID] = set()
+        self._deadline_grace_seconds = deadline_grace_seconds
 
     @property
     def _should_stop(self) -> bool:
@@ -144,9 +149,9 @@ class LLMWorkerService:
         while not self._should_stop:
             self._maybe_publish_worker_info()
             try:
-                pending = [p.batch_id for p in self._ch.get_pending_batches()]
+                pending = self._ch.get_pending_batches()
                 # Forget batches another worker completed.
-                self._started_batches.intersection_update(pending)
+                self._started_batches.intersection_update(p.batch_id for p in pending)
                 batch_pass = _BatchPass(self, pending)
                 while not batch_pass.done and not self._should_stop:
                     batch_pass.turn()
@@ -201,6 +206,31 @@ class LLMWorkerService:
             results_written += turn.results_written
             if turn.status is not TurnStatus.PAGE_WRITTEN:
                 return replace(turn, results_written=results_written)
+
+    def take_turn(self, batch: PendingBatch) -> BatchTurn:
+        """Close out a batch past its deadline and grace; otherwise process one
+        page of it."""
+        if batch.seconds_past_deadline > self._deadline_grace_seconds:
+            return self.close_out_batch(batch)
+        return self.process_batch_page(batch.batch_id)
+
+    def close_out_batch(self, batch: PendingBatch) -> BatchTurn:
+        """Fail every row of ``batch`` without a result and mark it complete,
+        without a model call: its reader has stopped waiting."""
+        if self._should_stop:
+            return self._interrupted(batch.batch_id, 0)
+        closed = self._ch.fail_remaining_rows(batch.batch_id, DEADLINE_PASSED_ERROR)
+        logger.warning(
+            "batch_deadline_passed",
+            extra={
+                "database": self._ch.database,
+                "batch_id": str(batch.batch_id),
+                "rows_closed": closed,
+                "deadline_source": "recorded" if batch.deadline_recorded else "default",
+                "seconds_past_deadline": batch.seconds_past_deadline,
+            },
+        )
+        return replace(self._complete_batch(batch.batch_id), results_written=closed)
 
     def process_batch_page(self, batch_id: UUID) -> BatchTurn:
         """Process one page of a batch's rows without a result.
@@ -431,6 +461,7 @@ def _run() -> None:
             capabilities=provider.capabilities,
         ),
         stop_event=stop_event,
+        deadline_grace_seconds=config.deadline_grace_seconds,
     )
     service.run()
 

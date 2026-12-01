@@ -7,7 +7,13 @@ from botocore.exceptions import ClientError
 
 from llm_worker.config import BedrockConfig
 from llm_worker.executor import BatchExecutor
-from llm_worker.main import BatchTurn, LLMWorkerService, TurnStatus, WorkerInfo
+from llm_worker.main import (
+    DEADLINE_PASSED_ERROR,
+    BatchTurn,
+    LLMWorkerService,
+    TurnStatus,
+    WorkerInfo,
+)
 from llm_worker.providers.bedrock import BedrockProvider
 from llm_worker.throttle import ThrottleGate
 
@@ -322,3 +328,66 @@ class TestThrottledBatches:
         assert results[0][3] == "failed"
         assert results[0][4] == "throttled and older than 600 seconds"
         assert _get_batch_status(ch_client, BATCH_1) == ("complete", 1, 0, 1)
+
+
+def _insert_pending_at(ch_client, batch_id, seconds_ago):
+    ch_client._client.command(
+        "INSERT INTO llm_batches (batch_id, status, created_at)"
+        f" VALUES ('{batch_id}', 'pending', now() - {seconds_ago})"
+    )
+
+
+def _insert_result(ch_client, batch_id, row_id):
+    ch_client._client.insert(
+        "llm_results",
+        [[batch_id, row_id, '{"output_text": "done"}', "complete", ""]],
+        column_names=["batch_id", "row_id", "response", "status", "error"],
+    )
+
+
+class TestDeadlineCloseOut:
+    """The schema here has no max_wait_seconds, so the deadline is created_at
+    plus the 850 s default and the grace is 120 s."""
+
+    def test_closes_out_rows_without_a_result_and_completes(self, ch_client, mocker):
+        for row in (ROW_1, ROW_2, ROW_3):
+            _insert_input(ch_client, BATCH_1, row)
+        _insert_result(ch_client, BATCH_1, ROW_1)
+        _insert_pending_at(ch_client, BATCH_1, 1200)  # 350 s past the deadline
+        mock_boto = mocker.Mock()
+        service = _make_service(ch_client, mock_boto)
+        (pending,) = ch_client.get_pending_batches()
+
+        turn = service.take_turn(pending)
+
+        assert turn == BatchTurn(TurnStatus.COMPLETED, results_written=2)
+        results = _get_results(ch_client, BATCH_1)
+        assert [(r[1], r[3], r[4]) for r in results] == [
+            (ROW_1, "complete", ""),
+            (ROW_2, "failed", DEADLINE_PASSED_ERROR),
+            (ROW_3, "failed", DEADLINE_PASSED_ERROR),
+        ]
+        assert _get_batch_status(ch_client, BATCH_1) == ("complete", 3, 1, 2)
+        assert ch_client.get_pending_batches() == []
+        mock_boto.converse.assert_not_called()
+
+    def test_closing_out_again_writes_nothing(self, ch_client):
+        _insert_input(ch_client, BATCH_1, ROW_1)
+
+        assert ch_client.fail_remaining_rows(BATCH_1, DEADLINE_PASSED_ERROR) == 1
+        assert ch_client.fail_remaining_rows(BATCH_1, DEADLINE_PASSED_ERROR) == 0
+        assert len(_get_results(ch_client, BATCH_1)) == 1
+
+    def test_batch_within_its_grace_still_runs(self, ch_client, mocker):
+        _insert_input(ch_client, BATCH_1, ROW_1)
+        _insert_pending_at(ch_client, BATCH_1, 900)  # 50 s past, inside the grace
+        mock_boto = mocker.Mock()
+        mock_boto.converse.return_value = _text_response()
+        service = _make_service(ch_client, mock_boto)
+        (pending,) = ch_client.get_pending_batches()
+
+        assert pending.past_deadline
+        turn = service.take_turn(pending)
+
+        assert turn == BatchTurn(TurnStatus.PAGE_WRITTEN, results_written=1)
+        assert mock_boto.converse.call_count == 1

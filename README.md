@@ -8,7 +8,8 @@ parallel, and writes results back.
 
 The worker runs a continuous loop:
 
-1. **Poll** -- query ClickHouse for batches in `pending` status.
+1. **Poll** -- query ClickHouse for batches in `pending` status, earliest
+   deadline first (see [Batch deadlines](#batch-deadlines)).
 2. **Process** -- for each batch, fetch unprocessed input rows in pages and
    invoke the configured LLM provider in parallel (`ThreadPoolExecutor`, `MAX_WORKERS`).
 3. **Write** -- stream results back to ClickHouse in chunks of 50 rows, then
@@ -104,10 +105,9 @@ A throttled call doesn't fail its row. Throttles are Bedrock's
   the worker adds the time since it fetched the row. A row is never failed for
   its age while its model is paused: it is deferred until the pause ends, gets
   one call, and fails only if that call is throttled too. The limit must be greater than `THROTTLE_PAUSE_MAX_SECONDS`.
-- **Late results under sustained throttling.** The worker doesn't know how
-  long the reader of a batch waits for it. Under sustained throttling a
-  deferred row can come back after the reader has stopped waiting, and the
-  reader times out instead of seeing per-row errors.
+- **Late batches.** Under sustained throttling, a batch can pass its deadline
+  with rows still deferred. It is then closed out (see
+  [Batch deadlines](#batch-deadlines)).
 
 Other transient errors, such as 5xx responses (including Vertex 503 and 504),
 timeouts and connection errors, are retried up to `RETRY_MAX_ATTEMPTS` and then
@@ -117,6 +117,26 @@ The worker logs `llm_throttle_pause` when a model pauses and `row_deferred` for
 each deferred row. A turn that deferred rows logs `batch_deferred` instead of
 `batch_completed`, and a turn cut short by shutdown logs `batch_interrupted`.
 These logs carry error codes, never prompt or response content.
+
+### Batch deadlines
+
+A batch's writer can record `max_wait_seconds` on its `pending` row: how long
+the batch's reader waits for its results. The deadline is the row's
+`created_at` plus that wait, or plus 850 seconds when the batch has none or the
+table has no such column. ClickHouse measures both, never the worker's clock.
+
+- **Earliest deadline first.** Each poll fetches pending batches in deadline
+  order, so `PENDING_BATCH_LIMIT` keeps the most urgent ones.
+- **Close-out.** Once a batch is more than `DEADLINE_GRACE_SECONDS` past its
+  deadline, the worker writes the failed result `deadline passed before the row
+  was evaluated` for every row without one, and marks the batch `complete`,
+  with no model call. The grace leaves room for readers that poll a little past
+  the wait they record. Rows that already have a result keep it, and closing
+  out again writes nothing.
+
+The worker logs `batch_deadline_passed` with the database, batch id, rows
+closed, the deadline's source (`recorded` or `default`) and how many seconds
+past the deadline the batch is.
 
 ### Shutdown
 
@@ -208,11 +228,12 @@ Model selection is per-request via each input row's `model_id`, not env-configur
 
 | Variable              | Default | Description                                    |
 | --------------------- | ------- | ---------------------------------------------- |
-| `POLL_INTERVAL`       | `10`    | Seconds between polling cycles when idle or when every batch was throttled |
-| `PENDING_BATCH_LIMIT` | `100`   | Max pending batches to fetch per poll          |
+| `POLL_INTERVAL`       | `10`    | Seconds between polling cycles when a pass wrote nothing |
+| `PENDING_BATCH_LIMIT` | `100`   | Max pending batches to fetch per poll, earliest deadline first |
 | `BATCH_PAGE_SIZE`     | `100`   | Input rows fetched per page within a batch     |
 | `THROTTLE_PAUSE_MIN_SECONDS` | `1` | First pause for a throttled model, in seconds |
 | `THROTTLE_PAUSE_MAX_SECONDS` | `60` | Longest pause for a throttled model, in seconds |
+| `DEADLINE_GRACE_SECONDS` | `120` | How long past its deadline a batch is closed out; see [Batch deadlines](#batch-deadlines) |
 | `THROTTLE_MAX_ROW_AGE_SECONDS` | `600` | A throttled row fails instead of being deferred once its age (seconds since insert) plus `THROTTLE_PAUSE_MAX_SECONDS` reaches this (540s of age with the defaults). Must be greater than `THROTTLE_PAUSE_MAX_SECONDS`; see [Throttling](#throttling) |
 
 ## Testing
