@@ -1,3 +1,4 @@
+import logging
 import signal
 import threading
 import time
@@ -512,6 +513,80 @@ class TestBatchPaging:
 
         assert ch.get_batch_rows.call_count == 2
         assert executor.process_batch_iter.call_count == 1
+
+
+def _complete(row: int) -> LLMResult:
+    return LLMResult(BATCH_1, UUID(int=row), '{"output_text":"ok"}', "complete", "")
+
+
+def _logged_events(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "llm_worker.main"]
+
+
+class TestProcessBatchPage:
+    def test_each_call_processes_one_page_then_completes(self, caplog):
+        caplog.set_level(logging.INFO, logger="llm_worker.main")
+        ch = MagicMock()
+        ch.get_batch_rows.side_effect = [[MagicMock()], [MagicMock()], []]
+        ch.get_batch_counts.return_value = (2, 2, 0)
+        executor = MagicMock()
+        executor.process_batch_iter.side_effect = [
+            iter([_complete(1)]),
+            iter([_complete(2)]),
+        ]
+        service = _make_service(ch_mock=ch, executor_mock=executor)
+
+        turns = [service.process_batch_page(BATCH_1) for _ in range(3)]
+
+        assert [t.status for t in turns] == [
+            TurnStatus.PAGE_WRITTEN,
+            TurnStatus.PAGE_WRITTEN,
+            TurnStatus.COMPLETED,
+        ]
+        assert ch.write_results.call_count == 2
+        ch.write_batch_status.assert_called_once_with(BATCH_1, "complete", 2, 2, 0)
+        events = _logged_events(caplog)
+        assert events.count("batch_started") == 1
+        assert "batch_completed" in events
+        assert "batch_recovering" not in events
+
+    def test_a_page_with_deferred_rows_ends_the_turn(self):
+        ch = MagicMock()
+        ch.get_batch_rows.return_value = [MagicMock(), MagicMock()]
+        ch.get_batch_counts.return_value = (2, 1, 0)
+        executor = MagicMock()
+        executor.process_batch_iter.return_value = iter(
+            [_complete(1), Deferred(BATCH_1, UUID(int=2), "model-1")]
+        )
+        service = _make_service(ch_mock=ch, executor_mock=executor)
+
+        turn = service.process_batch_page(BATCH_1)
+
+        assert turn == BatchTurn(TurnStatus.DEFERRED, 1)
+        ch.write_batch_status.assert_not_called()
+
+    def test_stopping_worker_fetches_no_page(self):
+        ch = MagicMock()
+        service = _make_service(ch_mock=ch)
+        service.stop()
+
+        turn = service.process_batch_page(BATCH_1)
+
+        assert turn.status is TurnStatus.INTERRUPTED
+        ch.get_batch_rows.assert_not_called()
+
+    def test_batch_with_results_but_no_rows_left_is_recovered(self, caplog):
+        caplog.set_level(logging.INFO, logger="llm_worker.main")
+        ch = MagicMock()
+        ch.get_batch_rows.return_value = []
+        ch.get_batch_counts.return_value = (3, 2, 1)
+        service = _make_service(ch_mock=ch)
+
+        turn = service.process_batch_page(BATCH_1)
+
+        assert turn.status is TurnStatus.COMPLETED
+        assert "batch_recovering" in _logged_events(caplog)
+        ch.write_batch_status.assert_called_once_with(BATCH_1, "complete", 3, 2, 1)
 
 
 class TestBatchStatusWrite:

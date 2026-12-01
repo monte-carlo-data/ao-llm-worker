@@ -47,6 +47,8 @@ class TurnStatus(Enum):
 
     # Every row has a result and the batch is marked complete.
     COMPLETED = "completed"
+    # A page's results are written and the batch may have more rows.
+    PAGE_WRITTEN = "page_written"
     # The backend throttled some rows; the batch stays pending for a later turn.
     DEFERRED = "deferred"
     # The worker is stopping; the batch stays pending for the next worker.
@@ -93,6 +95,8 @@ class LLMWorkerService:
         self._stop_event = stop_event
         self._worker_info = worker_info
         self._worker_info_next_at: float | None = None
+        # Batches this worker has fetched rows for and not yet completed.
+        self._started_batches: set[UUID] = set()
 
     @property
     def _should_stop(self) -> bool:
@@ -152,76 +156,82 @@ class LLMWorkerService:
         self._worker_info_next_at = now + WORKER_INFO_REPUBLISH_SECONDS
 
     def process_single_batch(self, batch_id: UUID) -> BatchTurn:
-        saw_rows = False
-        deferred_rows = 0
-
+        """Process pages of a batch until it completes, defers or is interrupted."""
         while True:
-            # A stopping worker doesn't start another page. The batch keeps its
-            # remaining rows and stays pending for the next worker.
-            if self._should_stop:
-                return self._interrupted(batch_id, deferred_rows)
+            turn = self.process_batch_page(batch_id)
+            if turn.status is not TurnStatus.PAGE_WRITTEN:
+                return turn
 
-            rows = self._ch.get_batch_rows(batch_id)
-            if not rows:
-                break
+    def process_batch_page(self, batch_id: UUID) -> BatchTurn:
+        """Process one page of a batch's rows without a result.
 
-            if not saw_rows:
-                logger.info("batch_started", extra={"batch_id": str(batch_id)})
-                saw_rows = True
+        Returns PAGE_WRITTEN when the page's results are written and the batch
+        may have more rows, DEFERRED when some rows were left without a result,
+        INTERRUPTED when the worker is stopping, and COMPLETED when the batch
+        had no rows left and is now marked complete.
+        """
+        # A stopping worker doesn't start another page. The batch keeps its
+        # remaining rows and stays pending for the next worker.
+        if self._should_stop:
+            return self._interrupted(batch_id, 0)
 
+        rows = self._ch.get_batch_rows(batch_id)
+        if not rows:
+            return self._complete_batch(batch_id)
+
+        if batch_id not in self._started_batches:
+            logger.info("batch_started", extra={"batch_id": str(batch_id)})
+            self._started_batches.add(batch_id)
+
+        logger.info(
+            "batch_page_fetched",
+            extra={"batch_id": str(batch_id), "rows": len(rows)},
+        )
+        deferred_rows = self._write_results_in_chunks(
+            self._executor.process_batch_iter(rows, database=self._ch.database)
+        )
+        self._maybe_publish_worker_info()
+        if not deferred_rows:
+            return BatchTurn(TurnStatus.PAGE_WRITTEN)
+
+        # Deferred rows have no result, so the next page would fetch them again
+        # straight away. End the turn and let a later poll retry them. Rows
+        # deferred because the worker is stopping, possibly alongside throttled
+        # ones, leave the batch for the next worker.
+        if self._should_stop:
+            return self._interrupted(batch_id, deferred_rows)
+        _, total_completed, total_failed = self._ch.get_batch_counts(batch_id)
+        logger.info(
+            "batch_deferred",
+            extra={
+                "batch_id": str(batch_id),
+                "deferred_rows": deferred_rows,
+                "completed": total_completed,
+                "failed": total_failed,
+            },
+        )
+        return BatchTurn(TurnStatus.DEFERRED, deferred_rows)
+
+    def _complete_batch(self, batch_id: UUID) -> BatchTurn:
+        """Mark a batch with no rows left complete."""
+        total_rows, total_completed, total_failed = self._ch.get_batch_counts(
+            batch_id
+        )
+        if batch_id in self._started_batches:
+            self._started_batches.discard(batch_id)
             logger.info(
-                "batch_page_fetched",
-                extra={"batch_id": str(batch_id), "rows": len(rows)},
-            )
-            deferred_rows += self._write_results_in_chunks(
-                self._executor.process_batch_iter(rows, database=self._ch.database)
-            )
-            self._maybe_publish_worker_info()
-            # Deferred rows have no result, so the next page would fetch them
-            # again straight away. End the turn and let a later poll retry them.
-            if deferred_rows:
-                break
-
-        if deferred_rows:
-            # Rows deferred because the worker is stopping, possibly alongside
-            # throttled ones: the batch is left for the next worker.
-            if self._should_stop:
-                return self._interrupted(batch_id, deferred_rows)
-            total_rows, total_completed, total_failed = self._ch.get_batch_counts(
-                batch_id
-            )
-            logger.info(
-                "batch_deferred",
+                "batch_completed",
                 extra={
                     "batch_id": str(batch_id),
-                    "deferred_rows": deferred_rows,
                     "completed": total_completed,
                     "failed": total_failed,
                 },
             )
-            return BatchTurn(TurnStatus.DEFERRED, deferred_rows)
-
-        if not saw_rows:
-            total_rows, total_completed, total_failed = self._ch.get_batch_counts(
-                batch_id
-            )
-            if total_completed + total_failed == 0:
-                logger.info("batch_empty", extra={"batch_id": str(batch_id)})
-            else:
-                logger.info(
-                    "batch_recovering",
-                    extra={
-                        "batch_id": str(batch_id),
-                        "completed": total_completed,
-                        "failed": total_failed,
-                    },
-                )
+        elif total_completed + total_failed == 0:
+            logger.info("batch_empty", extra={"batch_id": str(batch_id)})
         else:
-            total_rows, total_completed, total_failed = self._ch.get_batch_counts(
-                batch_id
-            )
             logger.info(
-                "batch_completed",
+                "batch_recovering",
                 extra={
                     "batch_id": str(batch_id),
                     "completed": total_completed,
