@@ -298,7 +298,9 @@ class TestThrottledBatches:
         # The backend recovers: the next turn completes every row.
         throttled = False
         time.sleep(0.05)  # past the short pause
-        assert service.process_single_batch(BATCH_1) == BatchTurn(TurnStatus.COMPLETED)
+        assert service.process_single_batch(BATCH_1) == BatchTurn(
+            TurnStatus.COMPLETED, results_written=2
+        )
 
         results = _get_results(ch_client, BATCH_1)
         assert [r[3] for r in results] == ["complete", "complete"]
@@ -311,7 +313,9 @@ class TestThrottledBatches:
         mock_boto.converse.side_effect = _throttling_error()
         service = _make_service(ch_client, mock_boto, max_row_age_seconds=600)
 
-        assert service.process_single_batch(BATCH_1) == BatchTurn(TurnStatus.COMPLETED)
+        assert service.process_single_batch(BATCH_1) == BatchTurn(
+            TurnStatus.COMPLETED, results_written=1
+        )
 
         results = _get_results(ch_client, BATCH_1)
         assert len(results) == 1
