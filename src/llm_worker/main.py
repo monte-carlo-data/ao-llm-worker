@@ -3,6 +3,7 @@
 import logging
 import os
 import signal
+import sys
 import threading
 import time
 from collections.abc import Iterable
@@ -329,7 +330,17 @@ class LLMWorkerService:
         self._stop_event.set()
 
 
-def run():
+def run() -> None:
+    """Run the worker until it is stopped. An unexpected error is logged without
+    its message and exits the process non-zero, so the orchestrator restarts it."""
+    try:
+        _run()
+    except Exception as exc:
+        logger.critical("worker_crashed", extra=error_fields(exc), exc_info=exc)
+        sys.exit(1)
+
+
+def _run() -> None:
     config = load_config()
     provider_config = load_provider_config(os.environ.get("LLM_PROVIDER", "bedrock"))
     ch = ClickHouseClient(
