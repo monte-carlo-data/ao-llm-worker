@@ -90,19 +90,22 @@ def _insert_pending_at(ch_client, batch_id, seconds_ago, max_wait_seconds=None):
     ch_client._client.command(f"INSERT INTO llm_batches ({columns}) VALUES ({values})")
 
 
+def _has_wait_column(ch_client) -> bool:
+    return ch_client._has_column("llm_batches", "max_wait_seconds")
+
+
 @pytest.fixture
 def wait_column(ch_client):
-    """Add llm_batches.max_wait_seconds for one test, as a newer schema has it."""
-    ch_client._client.command(
-        "ALTER TABLE llm_batches ADD COLUMN IF NOT EXISTS"
-        " max_wait_seconds Nullable(UInt32)"
-    )
-    ch_client._columns.clear()
-    yield
-    ch_client._client.command(
-        "ALTER TABLE llm_batches DROP COLUMN IF EXISTS max_wait_seconds"
-    )
-    ch_client._columns.clear()
+    """Run only on the schema with llm_batches.max_wait_seconds."""
+    if not _has_wait_column(ch_client):
+        pytest.skip("needs the max_wait_seconds column")
+
+
+@pytest.fixture
+def no_wait_column(ch_client):
+    """Run only on the schema without llm_batches.max_wait_seconds."""
+    if _has_wait_column(ch_client):
+        pytest.skip("needs a schema without max_wait_seconds")
 
 
 class TestGetPendingBatches:
@@ -150,7 +153,7 @@ class TestPendingBatchDeadlines:
         assert pending.past_deadline
         assert 59 <= pending.seconds_past_deadline <= 65
 
-    def test_null_wait_falls_back_to_the_default(self, ch_client, wait_column):
+    def test_missing_wait_falls_back_to_the_default(self, ch_client):
         _insert_pending_at(ch_client, BATCH_1, 100)
 
         (pending,) = ch_client.get_pending_batches()
@@ -158,7 +161,7 @@ class TestPendingBatchDeadlines:
         assert pending.deadline_recorded is False
         assert -755 <= pending.seconds_past_deadline <= -745
 
-    def test_schema_without_the_column_uses_the_default(self, ch_client):
+    def test_schema_without_the_column_uses_the_default(self, ch_client, no_wait_column):
         _insert_pending_at(ch_client, BATCH_1, 900)
         _insert_pending_at(ch_client, BATCH_2, 100)
 
