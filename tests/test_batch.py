@@ -346,8 +346,8 @@ def _insert_result(ch_client, batch_id, row_id):
 
 
 class TestDeadlineCloseOut:
-    """The schema here has no max_wait_seconds, so the deadline is created_at
-    plus the 850 s default and the grace is 120 s."""
+    """These batches record no wait, so on either schema the deadline is
+    created_at plus the 850 s default, and the grace is 120 s."""
 
     def test_closes_out_rows_without_a_result_and_completes(self, ch_client, mocker):
         for row in (ROW_1, ROW_2, ROW_3):

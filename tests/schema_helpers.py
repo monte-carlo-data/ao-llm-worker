@@ -1,0 +1,57 @@
+"""The chart's schema and grants, vendored in ``tests/chart_schema``, applied to
+a test database."""
+
+import re
+from pathlib import Path
+
+CHART_SCHEMA_DIR = Path(__file__).parent / "chart_schema"
+SCHEMA_FILES = sorted(CHART_SCHEMA_DIR.glob("*.sql"))
+
+# The column a newer schema adds to llm_batches. The vendored chart doesn't have
+# it yet, so the tests add it to cover both schemas.
+ADD_WAIT_COLUMN = (
+    "ALTER TABLE {database}.llm_batches ON CLUSTER '{{cluster}}'"
+    " ADD COLUMN IF NOT EXISTS max_wait_seconds Nullable(UInt32)"
+)
+
+
+def schema_statements(database: str, *, with_wait_column: bool) -> list[str]:
+    """The statements that build the worker's tables in ``database``."""
+    statements = [
+        path.read_text().strip().rstrip(";").replace("otel_traces.", f"{database}.")
+        for path in SCHEMA_FILES
+    ]
+    if with_wait_column:
+        statements.append(ADD_WAIT_COLUMN.format(database=database))
+    return statements
+
+
+_ROLE = re.compile(r"^(\w+):\s*$")
+_TABLE = re.compile(r"^\s+(\w+):\s*\[(.*)\]\s*$")
+
+
+def load_grants() -> dict[str, dict[str, list[str]]]:
+    """``grants.yaml`` as role -> table -> privileges."""
+    grants: dict[str, dict[str, list[str]]] = {}
+    role = None
+    for line in (CHART_SCHEMA_DIR / "grants.yaml").read_text().splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if match := _ROLE.match(line):
+            role = match.group(1)
+            grants[role] = {}
+        elif (match := _TABLE.match(line)) and role is not None:
+            grants[role][match.group(1)] = [
+                p.strip() for p in match.group(2).split(",") if p.strip()
+            ]
+        else:
+            raise ValueError(f"unexpected line in grants.yaml: {line!r}")
+    return grants
+
+
+def worker_grant_statements(database: str, user: str) -> list[str]:
+    """The chart's grants for the worker role, on ``database``, to ``user``."""
+    return [
+        f"GRANT {', '.join(privileges)} ON {database}.{table} TO {user}"
+        for table, privileges in load_grants()["llm_worker"].items()
+    ]
