@@ -218,6 +218,10 @@ All settings come from environment variables.
 | `CH_PORT`      | `8123`      | ClickHouse HTTP port      |
 | `CH_USER`      | `default`   | ClickHouse user           |
 | `CH_PASSWORD`  | *(empty)*   | ClickHouse password       |
+| `CH_CA_CERT`   | *(empty)*   | CA bundle to verify ClickHouse's certificate |
+
+The worker uses TLS when `CH_CA_CERT` is set or `CH_PORT` is 443 or 8443. Without
+`CH_CA_CERT`, it verifies the server's certificate against the system trust store.
 
 #### Tenants
 
