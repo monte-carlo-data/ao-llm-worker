@@ -1,5 +1,4 @@
 import threading
-import time
 
 import pytest
 
@@ -128,64 +127,27 @@ class TestMaxPause:
         assert ThrottleGate(1.0, 8.0).max_pause == 8.0
 
 
-class TestWait:
-    def test_returns_immediately_without_a_pause(self):
-        gate = ThrottleGate(1.0, 8.0)
-        started = time.monotonic()
+class TestRemainingPause:
+    def test_zero_without_a_pause(self):
+        gate, _ = _gate()
 
-        assert gate.wait("m", threading.Event()) is True
-        assert time.monotonic() - started < 0.05
+        assert gate.remaining_pause("m") == 0.0
 
-    def test_blocks_until_pause_ends(self):
-        gate = ThrottleGate(0.2, 0.2)
-        gate.on_throttle("m", call_started_at=gate.now())
-        started = time.monotonic()
+    def test_counts_down_and_never_goes_negative(self):
+        gate, clock = _gate(min_pause=4.0)
+        gate.on_throttle("m", call_started_at=clock())
 
-        assert gate.wait("m", threading.Event()) is True
-        assert time.monotonic() - started >= 0.15
+        assert gate.remaining_pause("m") == 4.0
+        clock.advance(3)
+        assert gate.remaining_pause("m") == 1.0
+        clock.advance(5)
+        assert gate.remaining_pause("m") == 0.0
 
-    def test_other_model_does_not_wait(self):
-        gate = ThrottleGate(30.0, 30.0)
-        gate.on_throttle("a", call_started_at=gate.now())
-        started = time.monotonic()
+    def test_other_model_is_not_paused(self):
+        gate, clock = _gate()
+        gate.on_throttle("a", call_started_at=clock())
 
-        assert gate.wait("b", threading.Event()) is True
-        assert time.monotonic() - started < 0.05
-
-    def test_stop_event_wakes_every_waiter(self):
-        gate = ThrottleGate(30.0, 30.0)
-        gate.on_throttle("m", call_started_at=gate.now())
-        stop = threading.Event()
-        results = []
-
-        entered = threading.Semaphore(0)
-
-        def wait():
-            entered.release()
-            results.append(gate.wait("m", stop))
-
-        threads = [threading.Thread(target=wait) for _ in range(5)]
-        for t in threads:
-            t.start()
-        for _ in threads:
-            assert entered.acquire(timeout=1)
-        time.sleep(0.05)  # every thread is now blocked in the pause
-        stop.set()
-        for t in threads:
-            t.join(timeout=1)
-
-        assert not any(t.is_alive() for t in threads)
-        assert results == [False] * 5
-
-    def test_any_wake_event_ends_the_wait(self):
-        gate = ThrottleGate(30.0, 30.0)
-        gate.on_throttle("m", call_started_at=gate.now())
-        stop, abort = threading.Event(), threading.Event()
-        threading.Timer(0.05, abort.set).start()
-        started = time.monotonic()
-
-        assert gate.wait("m", stop, abort) is False
-        assert time.monotonic() - started < 1
+        assert gate.remaining_pause("b") == 0.0
 
 
 class TestValidation:

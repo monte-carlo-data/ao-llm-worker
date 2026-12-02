@@ -3,10 +3,11 @@
 import logging
 import os
 import signal
+import sys
 import threading
 import time
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from types import FrameType
 from uuid import UUID
@@ -19,11 +20,13 @@ from tenacity import (
     wait_exponential,
 )
 
-from llm_worker.clickhouse import ClickHouseClient, LLMResult
-from llm_worker.config import load_config
+from llm_worker.clickhouse import ClickHouseClient, LLMResult, PendingBatch
+from llm_worker.config import DEFAULT_DEADLINE_GRACE_SECONDS, load_config
+from llm_worker.errors import error_fields, is_fatal, is_transient
 from llm_worker.executor import BatchExecutor, Deferred, RowOutcome
 from llm_worker.providers import create_provider, load_provider_config
-from llm_worker.logging_setup import configure_logging
+from llm_worker.logging_setup import configure_logging, database_log_context
+from llm_worker.tenants import TenantRegistry
 from llm_worker.throttle import ThrottleGate
 
 configure_logging()
@@ -38,6 +41,14 @@ BATCH_STATUS_WRITE_MAX_ATTEMPTS = 3
 WORKER_INFO_REPUBLISH_SECONDS = 600
 # A failed write, such as at startup before ClickHouse is reachable, retries sooner.
 WORKER_INFO_RETRY_SECONDS = 30
+# The result error for a row whose batch passed its deadline before the row ran.
+DEADLINE_PASSED_ERROR = "deadline passed before the row was evaluated"
+# Consecutive failed turns, not counting transient errors, after which a batch is
+# set aside until it is due to be closed out.
+QUARANTINE_AFTER_FAILURES = 3
+# A batch is closed out within minutes of its deadline, so per-batch state this
+# old belongs to a batch something else completed.
+BATCH_STATE_RETENTION_SECONDS = 24 * 60 * 60
 
 
 class TurnStatus(Enum):
@@ -45,7 +56,10 @@ class TurnStatus(Enum):
 
     # Every row has a result and the batch is marked complete.
     COMPLETED = "completed"
-    # The backend throttled some rows; the batch stays pending for a later turn.
+    # A page's results are written and the batch may have more rows.
+    PAGE_WRITTEN = "page_written"
+    # Some rows were deferred because the backend throttled them or their model is
+    # paused; the batch stays pending for a later turn.
     DEFERRED = "deferred"
     # The worker is stopping; the batch stays pending for the next worker.
     INTERRUPTED = "interrupted"
@@ -56,12 +70,32 @@ class BatchTurn:
     """What one turn on a batch did, for the caller's scheduling.
 
     ``deferred_rows`` counts rows left without a result in this turn (throttled,
-    or the worker stopped); the batch stays pending and a later turn retries
-    them.
+    their model paused, or the worker stopped); the batch stays pending and a
+    later turn retries them. ``results_written`` counts the results this turn wrote.
     """
 
     status: TurnStatus
     deferred_rows: int = 0
+    results_written: int = 0
+
+    @property
+    def wrote(self) -> bool:
+        """Whether the turn changed the batch: wrote results or completed it."""
+        return self.results_written > 0 or self.status is TurnStatus.COMPLETED
+
+
+@dataclass(frozen=True)
+class TenantTurn:
+    """What one tenant's turn in a pass did."""
+
+    # Results were written or a batch was completed.
+    wrote: bool = False
+    # A batch was completed or closed out.
+    completed: bool = False
+    # A page deferred rows: a paused or throttled model, or the worker stopping.
+    deferred: bool = False
+    # A batch's turn raised.
+    errored: bool = False
 
 
 @dataclass(frozen=True)
@@ -73,7 +107,9 @@ class WorkerInfo:
     capabilities: tuple[str, ...]
 
 
-class LLMWorkerService:
+class TenantWorker:
+    """Processes one tenant database's batches."""
+
     def __init__(
         self,
         ch: ClickHouseClient,
@@ -82,54 +118,115 @@ class LLMWorkerService:
         *,
         worker_info: WorkerInfo,
         stop_event: threading.Event,
+        deadline_grace_seconds: int = DEFAULT_DEADLINE_GRACE_SECONDS,
     ):
         self._ch = ch
         self._executor = executor
         self._poll_interval = poll_interval
-        # Set on SIGTERM/SIGINT or stop(). An Event rather than a bool so threads
-        # waiting out a throttle pause can share it and wake up promptly.
+        # Set on SIGTERM/SIGINT or stop(). An Event rather than a bool so the
+        # executor's threads can share it and stop promptly.
         self._stop_event = stop_event
         self._worker_info = worker_info
         self._worker_info_next_at: float | None = None
+        self._deadline_grace_seconds = deadline_grace_seconds
+        # Per-batch state, by when it was recorded (monotonic seconds):
+        # batches this worker has fetched rows for and not yet completed,
+        self._started_batches: dict[UUID, float] = {}
+        # consecutive failed turns not counting transient errors,
+        self._failures: dict[UUID, tuple[int, float]] = {}
+        # and batches set aside after repeated failures. A set-aside batch is
+        # skipped until it is due to be closed out.
+        self._quarantined: dict[UUID, float] = {}
 
     @property
     def _should_stop(self) -> bool:
         return self._stop_event.is_set()
 
-    def run(self) -> None:
-        self._install_signal_handlers()
-        logger.info("worker_started", extra={"poll_interval": self._poll_interval})
+    def take_tenant_turn(self) -> TenantTurn:
+        """Give this tenant one turn: a page of its earliest-deadline batch that
+        can make progress.
 
-        while not self._should_stop:
-            self._maybe_publish_worker_info()
+        The pending batches are fetched fresh, so their deadlines are current. A
+        batch whose page deferred every row, such as one on a paused model, is
+        passed over for the next. A batch past its deadline and grace is closed
+        out instead. An error ends the turn and counts against its batch;
+        after QUARANTINE_AFTER_FAILURES consecutive failures that aren't
+        transient, the batch is set aside until it is due to be closed out.
+
+        Raises:
+            Exception: An error that should stop the worker (see
+                ``errors.is_fatal``), or one fetching the pending batches.
+        """
+        self._maybe_publish_worker_info()
+        self._forget_old_batch_state()
+        deferred = False
+        for batch in self._ch.get_pending_batches():
+            if self._should_stop:
+                break
+            if self._set_aside(batch):
+                continue
             try:
-                progressed = False
-                for batch_id in self._ch.get_pending_batches():
-                    if self._should_stop:
-                        break
-                    turn = self.process_single_batch(batch_id)
-                    if turn.status is TurnStatus.COMPLETED:
-                        progressed = True
-                # Wait when there was nothing to do, or when every batch only
-                # deferred rows: polling again at once would refetch rows the
-                # backend is still throttling.
-                if not progressed:
-                    self._idle_wait()
-            except ClickHouseError as exc:
-                logger.error("polling_error", extra={"error": str(exc)})
-                self._idle_wait()
+                turn = self.take_turn(batch)
+            except Exception as exc:
+                if is_fatal(exc):
+                    raise
+                self._record_failure(batch.batch_id, exc)
+                return TenantTurn(deferred=deferred, errored=True)
+            self._failures.pop(batch.batch_id, None)
+            if turn.status is TurnStatus.DEFERRED and not turn.wrote:
+                deferred = True
+                continue
+            completed = turn.status is TurnStatus.COMPLETED
+            return TenantTurn(
+                wrote=turn.wrote,
+                completed=completed,
+                deferred=deferred or turn.status is TurnStatus.DEFERRED,
+            )
+        return TenantTurn(deferred=deferred)
 
-        logger.info("worker_stopped")
+    def _set_aside(self, batch: PendingBatch) -> bool:
+        return (
+            batch.batch_id in self._quarantined
+            and batch.seconds_past_deadline <= self._deadline_grace_seconds
+        )
 
-    def _idle_wait(self) -> None:
-        """Wait one poll interval, returning early if the worker is stopping."""
-        self._stop_event.wait(self._poll_interval)
+    def _record_failure(self, batch_id: UUID, exc: Exception) -> None:
+        transient = is_transient(exc)
+        failures = self._failures.get(batch_id, (0, 0.0))[0]
+        if not transient:
+            failures += 1
+        quarantined = failures >= QUARANTINE_AFTER_FAILURES
+        if quarantined:
+            self._failures.pop(batch_id, None)
+            self._quarantined[batch_id] = time.monotonic()
+        elif not transient:
+            self._failures[batch_id] = (failures, time.monotonic())
+        logger.error(
+            "tenant_error",
+            extra={
+                "database": self._ch.database,
+                "batch_id": str(batch_id),
+                **error_fields(exc),
+                "transient": transient,
+                "consecutive_failures": failures,
+                "quarantined": quarantined,
+            },
+        )
+
+    def _forget_old_batch_state(self) -> None:
+        cutoff = time.monotonic() - BATCH_STATE_RETENTION_SECONDS
+        for state in (self._started_batches, self._quarantined):
+            for batch_id in [b for b, at in state.items() if at < cutoff]:
+                del state[batch_id]
+        for batch_id in [b for b, (_, at) in self._failures.items() if at < cutoff]:
+            del self._failures[batch_id]
 
     def _maybe_publish_worker_info(self) -> None:
-        """Publish the worker info at startup, then every WORKER_INFO_REPUBLISH_SECONDS.
+        """Publish the worker info to this tenant when the tenant is first served,
+        then every WORKER_INFO_REPUBLISH_SECONDS.
 
-        Called from the poll loop and between pages of a batch, so a long backlog
-        can't delay it. Best-effort: a failure is logged, retried after
+        Called at the start of each pass and between pages of a batch, so a long
+        backlog can't delay it. Best-effort: a failure is logged, retried after
         WORKER_INFO_RETRY_SECONDS, and never stops batch processing. A stopping
         worker doesn't publish.
         """
@@ -144,82 +241,106 @@ class LLMWorkerService:
         try:
             self._ch.write_worker_info(info.cloud, info.provider, info.capabilities)
         except Exception as exc:  # noqa: BLE001 — best-effort metadata write
-            logger.warning("worker_info_write_failed", extra={"error": str(exc)})
+            logger.warning("worker_info_write_failed", extra=error_fields(exc))
             self._worker_info_next_at = now + WORKER_INFO_RETRY_SECONDS
             return
         self._worker_info_next_at = now + WORKER_INFO_REPUBLISH_SECONDS
 
-    def process_single_batch(self, batch_id: UUID) -> BatchTurn:
-        saw_rows = False
-        deferred_rows = 0
+    def take_turn(self, batch: PendingBatch) -> BatchTurn:
+        """Close out a batch past its deadline and grace; otherwise process one
+        page of it."""
+        if batch.seconds_past_deadline > self._deadline_grace_seconds:
+            return self.close_out_batch(batch)
+        return self.process_batch_page(batch.batch_id)
 
-        while True:
-            # A stopping worker doesn't start another page. The batch keeps its
-            # remaining rows and stays pending for the next worker.
-            if self._should_stop:
-                return self._interrupted(batch_id, deferred_rows)
+    def close_out_batch(self, batch: PendingBatch) -> BatchTurn:
+        """Fail every row of ``batch`` without a result and mark it complete,
+        without a model call: its reader has stopped waiting."""
+        if self._should_stop:
+            return self._interrupted(batch.batch_id, 0)
+        closed = self._ch.fail_remaining_rows(batch.batch_id, DEADLINE_PASSED_ERROR)
+        logger.warning(
+            "batch_deadline_passed",
+            extra={
+                "database": self._ch.database,
+                "batch_id": str(batch.batch_id),
+                "rows_closed": closed,
+                "deadline_source": "recorded" if batch.deadline_recorded else "default",
+                "seconds_past_deadline": batch.seconds_past_deadline,
+            },
+        )
+        return replace(self._complete_batch(batch.batch_id), results_written=closed)
 
-            rows = self._ch.get_batch_rows(batch_id)
-            if not rows:
-                break
+    def process_batch_page(self, batch_id: UUID) -> BatchTurn:
+        """Process one page of a batch's rows without a result.
 
-            if not saw_rows:
-                logger.info("batch_started", extra={"batch_id": str(batch_id)})
-                saw_rows = True
+        Returns PAGE_WRITTEN when the page's results are written and the batch
+        may have more rows, DEFERRED when some rows were left without a result,
+        INTERRUPTED when the worker is stopping, and COMPLETED when the batch
+        had no rows left and is now marked complete.
+        """
+        # A stopping worker doesn't start another page. The batch keeps its
+        # remaining rows and stays pending for the next worker.
+        if self._should_stop:
+            return self._interrupted(batch_id, 0)
 
+        rows = self._ch.get_batch_rows(batch_id)
+        if not rows:
+            return self._complete_batch(batch_id)
+
+        if batch_id not in self._started_batches:
+            logger.info("batch_started", extra={"batch_id": str(batch_id)})
+            self._started_batches[batch_id] = time.monotonic()
+
+        logger.info(
+            "batch_page_fetched",
+            extra={"batch_id": str(batch_id), "rows": len(rows)},
+        )
+        results_written, deferred_rows = self._write_results_in_chunks(
+            self._executor.process_batch_iter(rows, database=self._ch.database)
+        )
+        self._maybe_publish_worker_info()
+        if not deferred_rows:
+            return BatchTurn(TurnStatus.PAGE_WRITTEN, 0, results_written)
+
+        # Deferred rows have no result, so the next page would fetch them again
+        # straight away. End the turn and let a later pass retry them. Rows
+        # deferred because the worker is stopping, possibly alongside throttled
+        # ones, leave the batch for the next worker.
+        if self._should_stop:
+            return self._interrupted(batch_id, deferred_rows, results_written)
+        _, total_completed, total_failed = self._ch.get_batch_counts(batch_id)
+        logger.info(
+            "batch_deferred",
+            extra={
+                "batch_id": str(batch_id),
+                "deferred_rows": deferred_rows,
+                "completed": total_completed,
+                "failed": total_failed,
+            },
+        )
+        return BatchTurn(TurnStatus.DEFERRED, deferred_rows, results_written)
+
+    def _complete_batch(self, batch_id: UUID) -> BatchTurn:
+        """Mark a batch with no rows left complete."""
+        total_rows, total_completed, total_failed = self._ch.get_batch_counts(
+            batch_id
+        )
+        self._quarantined.pop(batch_id, None)
+        if self._started_batches.pop(batch_id, None) is not None:
             logger.info(
-                "batch_page_fetched",
-                extra={"batch_id": str(batch_id), "rows": len(rows)},
-            )
-            deferred_rows += self._write_results_in_chunks(
-                self._executor.process_batch_iter(rows)
-            )
-            self._maybe_publish_worker_info()
-            # Deferred rows have no result, so the next page would fetch them
-            # again straight away. End the turn and let a later poll retry them.
-            if deferred_rows:
-                break
-
-        if deferred_rows:
-            # Rows deferred because the worker is stopping, possibly alongside
-            # throttled ones: the batch is left for the next worker.
-            if self._should_stop:
-                return self._interrupted(batch_id, deferred_rows)
-            total_rows, total_completed, total_failed = self._ch.get_batch_counts(
-                batch_id
-            )
-            logger.info(
-                "batch_deferred",
+                "batch_completed",
                 extra={
                     "batch_id": str(batch_id),
-                    "deferred_rows": deferred_rows,
                     "completed": total_completed,
                     "failed": total_failed,
                 },
             )
-            return BatchTurn(TurnStatus.DEFERRED, deferred_rows)
-
-        if not saw_rows:
-            total_rows, total_completed, total_failed = self._ch.get_batch_counts(
-                batch_id
-            )
-            if total_completed + total_failed == 0:
-                logger.info("batch_empty", extra={"batch_id": str(batch_id)})
-            else:
-                logger.info(
-                    "batch_recovering",
-                    extra={
-                        "batch_id": str(batch_id),
-                        "completed": total_completed,
-                        "failed": total_failed,
-                    },
-                )
+        elif total_completed + total_failed == 0:
+            logger.info("batch_empty", extra={"batch_id": str(batch_id)})
         else:
-            total_rows, total_completed, total_failed = self._ch.get_batch_counts(
-                batch_id
-            )
             logger.info(
-                "batch_completed",
+                "batch_recovering",
                 extra={
                     "batch_id": str(batch_id),
                     "completed": total_completed,
@@ -237,16 +358,22 @@ class LLMWorkerService:
         return BatchTurn(TurnStatus.COMPLETED)
 
     @staticmethod
-    def _interrupted(batch_id: UUID, deferred_rows: int) -> BatchTurn:
+    def _interrupted(
+        batch_id: UUID, deferred_rows: int, results_written: int = 0
+    ) -> BatchTurn:
         logger.info(
             "batch_interrupted",
             extra={"batch_id": str(batch_id), "deferred_rows": deferred_rows},
         )
-        return BatchTurn(TurnStatus.INTERRUPTED, deferred_rows)
+        return BatchTurn(TurnStatus.INTERRUPTED, deferred_rows, results_written)
 
-    def _write_results_in_chunks(self, results: Iterable[RowOutcome]) -> int:
-        """Write results in chunks and return how many rows were deferred."""
+    def _write_results_in_chunks(
+        self, results: Iterable[RowOutcome]
+    ) -> tuple[int, int]:
+        """Write results in chunks. Returns how many results were written and
+        how many rows were deferred."""
         pending: list[LLMResult] = []
+        written = 0
         deferred = 0
 
         for result in results:
@@ -256,11 +383,13 @@ class LLMWorkerService:
             pending.append(result)
             if len(pending) >= RESULT_WRITE_BATCH_SIZE:
                 self._write_results_with_retry(pending)
+                written += len(pending)
                 pending = []
 
         if pending:
             self._write_results_with_retry(pending)
-        return deferred
+            written += len(pending)
+        return written, deferred
 
     def _write_results_with_retry(self, results: list[LLMResult]) -> None:
         retrying = Retrying(
@@ -274,9 +403,9 @@ class LLMWorkerService:
                     "attempt": state.attempt_number,
                     "max_attempts": RESULT_WRITE_MAX_ATTEMPTS,
                     "results": len(results),
-                    "error": str(state.outcome.exception())
-                    if state.outcome
-                    else "unknown",
+                    **error_fields(
+                        state.outcome.exception() if state.outcome else None
+                    ),
                 },
             ),
         )
@@ -303,9 +432,9 @@ class LLMWorkerService:
                     "batch_id": str(batch_id),
                     "attempt": state.attempt_number,
                     "max_attempts": BATCH_STATUS_WRITE_MAX_ATTEMPTS,
-                    "error": str(state.outcome.exception())
-                    if state.outcome
-                    else "unknown",
+                    **error_fields(
+                        state.outcome.exception() if state.outcome else None
+                    ),
                 },
             ),
         )
@@ -314,6 +443,117 @@ class LLMWorkerService:
                 self._ch.write_batch_status(
                     batch_id, status, total_rows, completed_rows, failed_rows
                 )
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+
+class LLMWorkerService:
+    """Serves every tenant the worker discovers, taking turns between them.
+
+    Each pass rediscovers the tenants and gives each tenant one turn: a page of
+    its earliest-deadline batch that can make progress. A busy tenant therefore
+    gets one page per pass however long its backlog, and a new batch or tenant
+    is seen on the next pass. An error in a tenant's turn ends that turn and the
+    others carry on. An authentication failure ends the worker.
+    """
+
+    def __init__(
+        self,
+        tenants: TenantRegistry,
+        executor: BatchExecutor,
+        poll_interval: float,
+        *,
+        worker_info: WorkerInfo,
+        stop_event: threading.Event,
+        deadline_grace_seconds: int = DEFAULT_DEADLINE_GRACE_SECONDS,
+    ):
+        self._tenants = tenants
+        self._executor = executor
+        self._poll_interval = poll_interval
+        self._worker_info = worker_info
+        # Set on SIGTERM/SIGINT or stop(); shared with the executor and every TenantWorker.
+        self._stop_event = stop_event
+        self._deadline_grace_seconds = deadline_grace_seconds
+        self._workers: dict[str, TenantWorker] = {}
+
+    @property
+    def _should_stop(self) -> bool:
+        return self._stop_event.is_set()
+
+    def run(self) -> None:
+        self._install_signal_handlers()
+        logger.info("worker_started", extra={"poll_interval": self._poll_interval})
+        while not self._should_stop:
+            # Wait only when the pass wrote nothing: there was nothing to do,
+            # every row was deferred, or discovery failed. Polling again at once
+            # would refetch rows the backend is still throttling.
+            if not self._run_pass():
+                self._idle_wait()
+        logger.info("worker_stopped")
+
+    def _run_pass(self) -> bool:
+        """Run one pass over every tenant. Returns whether it wrote anything."""
+        if not self._tenants.refresh() or self._should_stop:
+            return False
+        databases = self._tenants.databases
+        for database in list(self._workers):
+            if database not in databases:
+                del self._workers[database]
+
+        started = time.monotonic()
+        turns = completed = deferred = errored = 0
+        wrote = False
+        for database in databases:
+            if self._should_stop:
+                break
+            try:
+                with database_log_context(database):
+                    turn = self._worker(database).take_tenant_turn()
+            except Exception as exc:
+                if is_fatal(exc):
+                    raise
+                logger.error(
+                    "tenant_error", extra={"database": database, **error_fields(exc)}
+                )
+                errored += 1
+                continue
+            turns += 1
+            wrote = wrote or turn.wrote
+            completed += turn.completed
+            deferred += turn.deferred
+            errored += turn.errored
+
+        logger.info(
+            "tenant_pass_completed",
+            extra={
+                "tenants": len(databases),
+                "turns": turns,
+                "batches_completed": completed,
+                "turns_deferred": deferred,
+                "tenants_errored": errored,
+                "duration_ms": round((time.monotonic() - started) * 1000),
+            },
+        )
+        return wrote
+
+    def _worker(self, database: str) -> TenantWorker:
+        worker = self._workers.get(database)
+        if worker is None:
+            worker = TenantWorker(
+                self._tenants.client(database),
+                self._executor,
+                self._poll_interval,
+                worker_info=self._worker_info,
+                stop_event=self._stop_event,
+                deadline_grace_seconds=self._deadline_grace_seconds,
+            )
+            self._workers[database] = worker
+        return worker
+
+    def _idle_wait(self) -> None:
+        """Wait one poll interval, returning early if the worker is stopping."""
+        self._stop_event.wait(self._poll_interval)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -328,13 +568,27 @@ class LLMWorkerService:
         self._stop_event.set()
 
 
-def run():
+def run() -> None:
+    """Run the worker until it is stopped. An unexpected error is logged without
+    its message and exits the process non-zero, so the orchestrator restarts it."""
+    try:
+        _run()
+    except Exception as exc:
+        logger.critical("worker_crashed", extra=error_fields(exc), exc_info=exc)
+        sys.exit(1)
+
+
+def _run() -> None:
     config = load_config()
     provider_config = load_provider_config(os.environ.get("LLM_PROVIDER", "bedrock"))
-    ch = ClickHouseClient(
-        config.clickhouse,
-        pending_batch_limit=config.pending_batch_limit,
-        batch_page_size=config.batch_page_size,
+    tenants = TenantRegistry(
+        ClickHouseClient(config.clickhouse),
+        lambda database: ClickHouseClient(
+            config.clickhouse,
+            database,
+            pending_batch_limit=config.pending_batch_limit,
+            batch_page_size=config.batch_page_size,
+        ),
     )
     provider = create_provider(provider_config, max_concurrency=config.max_workers)
     # One stop signal for the whole worker: the service sets it on SIGTERM/SIGINT.
@@ -350,9 +604,8 @@ def run():
         stop_event=stop_event,
         max_row_age_seconds=config.throttle_max_row_age_seconds,
     )
-    # The service publishes the worker info at startup and then periodically.
     service = LLMWorkerService(
-        ch,
+        tenants,
         executor,
         config.poll_interval,
         worker_info=WorkerInfo(
@@ -361,8 +614,12 @@ def run():
             capabilities=provider.capabilities,
         ),
         stop_event=stop_event,
+        deadline_grace_seconds=config.deadline_grace_seconds,
     )
-    service.run()
+    try:
+        service.run()
+    finally:
+        tenants.close()
 
 
 if __name__ == "__main__":
