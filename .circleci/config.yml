@@ -104,6 +104,10 @@ jobs:
         type: string
     machine:
       image: ubuntu-2204:current
+    environment:
+      # The machine image defaults to a newer Python than the other jobs use, one
+      # some dependencies ship no wheels for yet; uv then builds them from source.
+      UV_PYTHON: "3.14"
     steps:
       - checkout
       - run:
