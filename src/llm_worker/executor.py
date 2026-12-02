@@ -24,8 +24,11 @@ from tenacity import (
     wait_exponential,
 )
 
+from llm_worker.call_context import CallContext, call_context
 from llm_worker.clickhouse import LLMInput, LLMResult
 from llm_worker.contract import ContractRequest, build_request, resolve_model_ref
+from llm_worker.errors import error_fields
+from llm_worker.logging_setup import database_log_context
 from llm_worker.providers.base import ErrorDisposition, LLMProvider
 from llm_worker.throttle import ThrottleGate
 
@@ -34,7 +37,7 @@ logger = logging.getLogger(__name__)
 # The main thread waits on row futures in slices of this length. Python runs
 # signal handlers on the main thread, and an untimed wait may not wake for a
 # signal on every platform, so SIGTERM could otherwise go unhandled until a row
-# finishes, which can be a whole throttle pause.
+# finishes, which can be a retry backoff or a slow call.
 _FUTURES_WAIT_SLICE_SECONDS = 0.5
 
 
@@ -46,24 +49,30 @@ class _Aborted(Exception):
     """Raised inside a call attempt when another row has aborted the batch."""
 
 
+class _Paused(Exception):
+    """Raised inside a call attempt when the row's model is paused."""
+
+
 class DeferralReason(Enum):
     """Why a row was left without a result."""
 
     THROTTLED = "throttled"
+    MODEL_PAUSED = "model_paused"
     STOPPING = "stopping"
 
 
 @dataclass(frozen=True)
 class Deferred:
-    """A row left without a result, because the backend throttled it or the
-    worker is stopping. The batch stays pending and a later turn fetches it
-    again."""
+    """A row left without a result, because the backend throttled it, its model
+    is paused, or the worker is stopping. The batch stays pending and a later
+    turn fetches it again."""
 
     batch_id: UUID
     row_id: UUID
     model_id: str
     reason: DeferralReason = DeferralReason.THROTTLED
-    # The provider's error code for a throttle; empty when stopping.
+    # The provider's error code for a throttle; empty unless the row was
+    # throttled.
     error_code: str = field(default="", compare=False)
 
 
@@ -93,9 +102,17 @@ class BatchExecutor:
         self._retry_max_backoff = retry_max_backoff
         # Shared by every executor thread, and built from the worker's settings.
         self._gate = throttle_gate
-        # Set when the worker is stopping; wakes threads waiting out a pause or a
-        # retry backoff. The worker's signal handler sets this same event.
+        # Set when the worker is stopping; wakes threads waiting out a retry
+        # backoff. The worker's signal handler sets this same event.
         self._stop_event = stop_event
+
+    def _error_fields(self, exc: BaseException | None) -> dict[str, str | int]:
+        """Content-free log fields for a provider error: its type and the
+        provider's error code."""
+        fields = error_fields(exc)
+        if exc is not None:
+            fields["error_code"] = self._provider.error_code(exc)
+        return fields
 
     def _interruptible_sleep(self, seconds: float) -> None:
         self._stop_event.wait(seconds)
@@ -103,21 +120,21 @@ class BatchExecutor:
     def _call_through_gate(
         self, request: ContractRequest, abort_event: threading.Event | None
     ):
-        """One call attempt: wait out the model's pause, call the provider, and
-        report the outcome to the gate."""
+        """One call attempt: defer if the model is paused, otherwise call the
+        provider and report the outcome to the gate."""
         # Keyed on the resolved model, so prefixed and bare ids for the same
         # model share one pause, as they share one quota.
         model_id = resolve_model_ref(request.model_id)
         # A stopping worker starts no new calls, leaving the row for the next
-        # one, and an aborted batch makes no more calls. Either one also wakes a
-        # row waiting out a pause.
-        wake_events = [self._stop_event]
-        if abort_event is not None:
-            wake_events.append(abort_event)
-        if not self._gate.wait(model_id, *wake_events):
-            if self._stop_event.is_set():
-                raise _Stopped()
+        # one, and an aborted batch makes no more calls.
+        if self._stop_event.is_set():
+            raise _Stopped()
+        if abort_event is not None and abort_event.is_set():
             raise _Aborted()
+        # A row for a paused model is deferred rather than held, so the thread
+        # moves on to rows for other models.
+        if self._gate.remaining_pause(model_id) > 0:
+            raise _Paused()
         started_at = self._gate.now()
         try:
             response = self._provider.complete(request)
@@ -145,7 +162,7 @@ class BatchExecutor:
             # never use up its retry budget.
             retry=retry_if_exception(
                 lambda exc: (
-                    not isinstance(exc, (_Stopped, _Aborted))
+                    not isinstance(exc, (_Stopped, _Aborted, _Paused))
                     and self._provider.classify_error(exc) == ErrorDisposition.RETRY
                 )
             ),
@@ -159,9 +176,9 @@ class BatchExecutor:
                 extra={
                     "attempt": state.attempt_number,
                     "model_id": request.model_id,
-                    "error": str(state.outcome.exception())
-                    if state.outcome
-                    else "unknown",
+                    **self._error_fields(
+                        state.outcome.exception() if state.outcome else None
+                    ),
                 },
             ),
         )
@@ -230,9 +247,23 @@ class BatchExecutor:
         abort_event: threading.Event | None = None,
         *,
         received_at: float | None = None,
+        database: str | None = None,
     ) -> RowOutcome:
         """Run one row. ``received_at`` is the gate-clock time the row's page was
-        fetched (default: now), so the row's age grows as the worker holds it."""
+        fetched (default: now), so the row's age grows as the worker holds it.
+        ``database`` is the tenant database the row came from, for attributing
+        its model calls in logs."""
+        # Pool threads don't inherit the caller's log context, so set it here.
+        with database_log_context(database):
+            return self._invoke(input_row, abort_event, received_at, database)
+
+    def _invoke(
+        self,
+        input_row: LLMInput,
+        abort_event: threading.Event | None,
+        received_at: float | None,
+        database: str | None,
+    ) -> RowOutcome:
         if received_at is None:
             received_at = self._gate.now()
 
@@ -260,7 +291,7 @@ class BatchExecutor:
         except json.JSONDecodeError as e:
             logger.warning(
                 "row_invalid_json",
-                extra={"row_id": str(input_row.row_id), "error": str(e)},
+                extra={"row_id": str(input_row.row_id), **error_fields(e)},
             )
             return LLMResult(
                 batch_id=input_row.batch_id,
@@ -272,7 +303,7 @@ class BatchExecutor:
         except (KeyError, TypeError, AttributeError, ValueError) as e:
             logger.warning(
                 "row_invalid_contract",
-                extra={"row_id": str(input_row.row_id), "error": str(e)},
+                extra={"row_id": str(input_row.row_id), **error_fields(e)},
             )
             return LLMResult(
                 batch_id=input_row.batch_id,
@@ -283,7 +314,11 @@ class BatchExecutor:
             )
 
         try:
-            response = self._complete_with_retry(request, abort_event)
+            context = CallContext(
+                database, str(input_row.batch_id), str(input_row.row_id)
+            )
+            with call_context(context):
+                response = self._complete_with_retry(request, abort_event)
             logger.info(
                 "row_complete",
                 extra={
@@ -302,8 +337,12 @@ class BatchExecutor:
                 error="",
             )
         except _Stopped:
-            # Stopping (during a pause or a retry backoff): defer, don't fail.
+            # Stopping (before a call or during a retry backoff): defer, don't fail.
             return self._deferred(input_row, DeferralReason.STOPPING)
+        except _Paused:
+            # A row is never failed for its age while its model is paused,
+            # whether or not an earlier attempt already ran.
+            return self._deferred(input_row, DeferralReason.MODEL_PAUSED)
         except _Aborted:
             return self._aborted_result(input_row)
         except Exception as e:
@@ -327,14 +366,14 @@ class BatchExecutor:
                         "row_id": str(input_row.row_id),
                         "batch_id": str(input_row.batch_id),
                         "model_id": input_row.model_id,
-                        "error": str(e),
+                        **self._error_fields(e),
                     },
                 )
                 abort_event.set()
             else:
                 logger.error(
                     "row_failed",
-                    extra={"row_id": str(input_row.row_id), "error": str(e)},
+                    extra={"row_id": str(input_row.row_id), **self._error_fields(e)},
                 )
             return LLMResult(
                 batch_id=input_row.batch_id,
@@ -344,7 +383,9 @@ class BatchExecutor:
                 error=str(e),
             )
 
-    def process_batch_iter(self, inputs: list[LLMInput]) -> Iterator[RowOutcome]:
+    def process_batch_iter(
+        self, inputs: list[LLMInput], *, database: str | None = None
+    ) -> Iterator[RowOutcome]:
         abort_event = threading.Event()
         pending_inputs = iter(inputs)
         aborted_rows: list[LLMInput] = []
@@ -362,7 +403,11 @@ class BatchExecutor:
 
             def submit(row: LLMInput) -> None:
                 future = executor.submit(
-                    self.invoke, row, abort_event, received_at=received_at
+                    self.invoke,
+                    row,
+                    abort_event,
+                    received_at=received_at,
+                    database=database,
                 )
                 in_flight[future] = row
 
@@ -437,5 +482,7 @@ class BatchExecutor:
             else:
                 yield outcome
 
-    def process_batch(self, inputs: list[LLMInput]) -> list[RowOutcome]:
-        return list(self.process_batch_iter(inputs))
+    def process_batch(
+        self, inputs: list[LLMInput], *, database: str | None = None
+    ) -> list[RowOutcome]:
+        return list(self.process_batch_iter(inputs, database=database))

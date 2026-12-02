@@ -3,6 +3,7 @@
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 from uuid import UUID, uuid4
 
 import clickhouse_connect
@@ -11,6 +12,10 @@ from clickhouse_connect.driver.client import Client
 from llm_worker.config import ClickHouseConfig
 
 logger = logging.getLogger(__name__)
+
+# The deadline for a batch whose writer recorded no wait: the longest wait any
+# reader uses.
+DEFAULT_MAX_WAIT_SECONDS = 850
 
 
 @dataclass
@@ -26,6 +31,26 @@ class LLMInput:
     age_seconds: int = 0
 
 
+@dataclass(frozen=True)
+class PendingBatch:
+    """A pending batch and where it stands against its reader's deadline.
+
+    The deadline is the batch's ``created_at`` plus its ``max_wait_seconds``, or
+    plus ``DEFAULT_MAX_WAIT_SECONDS`` when it has none. Both are measured on
+    ClickHouse's clock.
+    """
+
+    batch_id: UUID
+    # Seconds since the deadline; negative before it.
+    seconds_past_deadline: int
+    # Whether the deadline came from the batch's own max_wait_seconds.
+    deadline_recorded: bool
+
+    @property
+    def past_deadline(self) -> bool:
+        return self.seconds_past_deadline > 0
+
+
 @dataclass
 class LLMResult:
     batch_id: UUID
@@ -35,10 +60,24 @@ class LLMResult:
     error: str
 
 
+# Ports that only take TLS. The client library infers TLS from them too, but its
+# documented contract is that an explicit ``secure`` overrides the port, so the
+# worker says so itself.
+_TLS_PORTS = frozenset({443, 8443})
+
+
 class ClickHouseClient:
+    """One connection to ClickHouse, bound to a tenant database.
+
+    Built with no ``database`` it connects without one, for discovering the
+    databases the worker can serve.
+    """
+
     def __init__(
         self,
         config: ClickHouseConfig | None = None,
+        database: str | None = None,
+        *,
         client: Client | None = None,
         pending_batch_limit: int = 100,
         batch_page_size: int = 100,
@@ -46,20 +85,58 @@ class ClickHouseClient:
         self._pending_batch_limit = pending_batch_limit
         self._batch_page_size = batch_page_size
         self._warned_no_capabilities_column = False
+        # (table, column) -> exists; cleared in write_worker_info.
+        self._columns: dict[tuple[str, str], bool] = {}
         if client:
             self._client = client
         elif config:
+            # Without a database, the connection uses the user's default, which
+            # discovery doesn't depend on.
+            bound: dict[str, Any] = {"database": database} if database else {}
             self._client = clickhouse_connect.get_client(
                 host=config.host,
                 port=config.port,
                 username=config.user,
                 password=config.password,
-                database=config.database,
-                secure=bool(config.ca_cert),
+                secure=bool(config.ca_cert) or config.port in _TLS_PORTS,
                 verify=config.ca_cert or True,
+                **bound,
             )
         else:
             raise ValueError("Either config or client must be provided")
+
+    @property
+    def database(self) -> str | None:
+        """The database this client reads and writes."""
+        return self._client.database
+
+    def close(self) -> None:
+        self._client.close()
+
+    def databases_with_table(self, table: str) -> list[str]:
+        """The databases holding ``table`` that this user can see."""
+        result = self._client.query(
+            """
+            SELECT DISTINCT database
+            FROM system.tables
+            WHERE name = {table:String}
+            ORDER BY database
+        """,
+            parameters={"table": table},
+        )
+        return [row[0] for row in result.result_rows]
+
+    def show_databases(self) -> list[str]:
+        return [row[0] for row in self._client.query("SHOW DATABASES").result_rows]
+
+    def table_exists(self, database: str, table: str) -> bool:
+        """Whether ``database.table`` exists. Raises access-denied (497) when the
+        user has no grant on it."""
+        result = self._client.query(
+            "EXISTS TABLE {database:Identifier}.{table:Identifier}",
+            parameters={"database": database, "table": table},
+        )
+        return bool(result.result_rows[0][0])
 
     def write_worker_info(
         self, cloud: str, provider: str, capabilities: Sequence[str]
@@ -80,8 +157,12 @@ class ClickHouseClient:
         without the token a republish couldn't replace a newer row written by
         something else, such as an older chart's schema job.
         """
+        # The worker info is republished on a schedule, and that schedule also
+        # refreshes the column checks, so a column added by a schema migration
+        # is picked up without a restart.
+        self._columns.clear()
         settings = {"async_insert": 0, "insert_deduplication_token": str(uuid4())}
-        if self._has_capabilities_column():
+        if self._has_column("llm_worker_info", "capabilities"):
             self._client.insert(
                 "llm_worker_info",
                 [[cloud, provider, list(capabilities)]],
@@ -110,35 +191,65 @@ class ClickHouseClient:
             self._warned_no_capabilities_column = True
             logger.warning("worker_info_written_without_capabilities", extra=extra)
 
-    def _has_capabilities_column(self) -> bool:
-        # Checked up front, not by parsing an insert error: the chart's schema Job
-        # and the worker roll out together, so the column can still be missing.
-        result = self._client.query(
-            """
-            SELECT count()
-            FROM system.columns
-            WHERE database = currentDatabase()
-              AND table = 'llm_worker_info'
-              AND name = 'capabilities'
-        """
-        )
-        return result.result_rows[0][0] > 0
+    def _has_column(self, table: str, column: str) -> bool:
+        """Whether ``table`` in this client's database has ``column``.
 
-    def get_pending_batches(self) -> list[UUID]:
+        Checked up front, not by parsing an error: the chart's schema Job and the
+        worker roll out together, so a new column can still be missing.
+        """
+        key = (table, column)
+        if key not in self._columns:
+            result = self._client.query(
+                """
+                SELECT count()
+                FROM system.columns
+                WHERE database = currentDatabase()
+                  AND table = {table:String}
+                  AND name = {column:String}
+            """,
+                parameters={"table": table, "column": column},
+            )
+            self._columns[key] = result.result_rows[0][0] > 0
+        return self._columns[key]
+
+    def get_pending_batches(self) -> list[PendingBatch]:
+        """Pending batches, earliest deadline first."""
+        if self._has_column("llm_batches", "max_wait_seconds"):
+            recorded_wait = "anyIf(max_wait_seconds, status = 'pending')"
+        else:
+            recorded_wait = "CAST(NULL, 'Nullable(UInt32)')"
         result = self._client.query(
             """
-            SELECT batch_id
+            SELECT
+                batch_id,
+                dateDiff('second', anyIf(created_at, status = 'pending'), now())
+                    - coalesce("""
+            + recorded_wait
+            + """, {default_max_wait:UInt32}) AS seconds_past_deadline,
+                """
+            + recorded_wait
+            + """ IS NOT NULL AS deadline_recorded
             FROM llm_batches
             GROUP BY batch_id
             HAVING
                 countIf(status = 'pending') > 0
                 AND countIf(status = 'complete') = 0
-            ORDER BY batch_id
+            ORDER BY seconds_past_deadline DESC, batch_id
             LIMIT {pending_batch_limit:UInt32}
         """,
-            parameters={"pending_batch_limit": self._pending_batch_limit},
+            parameters={
+                "default_max_wait": DEFAULT_MAX_WAIT_SECONDS,
+                "pending_batch_limit": self._pending_batch_limit,
+            },
         )
-        return [row[0] for row in result.result_rows]
+        return [
+            PendingBatch(
+                batch_id=row[0],
+                seconds_past_deadline=int(row[1]),
+                deadline_recorded=bool(row[2]),
+            )
+            for row in result.result_rows
+        ]
 
     def get_batch_rows(self, batch_id: UUID) -> list[LLMInput]:
         result = self._client.query(
@@ -187,6 +298,27 @@ class ClickHouseClient:
             settings={"async_insert": 1, "wait_for_async_insert": 1},
         )
         logger.info("results_written", extra={"count": len(results)})
+
+    def fail_remaining_rows(self, batch_id: UUID, error: str) -> int:
+        """Write a failed result with ``error`` for every row of the batch that
+        has none, in one statement, and return how many were written. Running it
+        again writes nothing."""
+        summary = self._client.command(
+            """
+            INSERT INTO llm_results (batch_id, row_id, response, status, error)
+            SELECT batch_id, row_id, '', 'failed', {error:String}
+            FROM llm_inputs
+            WHERE batch_id = {batch_id:UUID}
+              AND row_id NOT IN (
+                  SELECT row_id
+                  FROM llm_results
+                  WHERE batch_id = {batch_id:UUID}
+              )
+        """,
+            parameters={"batch_id": batch_id, "error": error},
+            settings={"async_insert": 0},
+        )
+        return int(getattr(summary, "written_rows", 0))
 
     def get_batch_counts(self, batch_id: UUID) -> tuple[int, int, int]:
         result = self._client.query(

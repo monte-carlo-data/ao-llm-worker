@@ -7,6 +7,7 @@ identical; only client construction differs (covered per-adapter in
 against both, parametrized on the ``backend`` fixture, so the two can't drift.
 """
 
+import logging
 from types import SimpleNamespace
 
 import anthropic
@@ -227,6 +228,78 @@ def _sdk_status_error(client, status):
     request = httpx.Request("POST", "https://anthropic.example.com")
     response = httpx.Response(status, request=request)
     return sdk._make_status_error("err", body=None, response=response)
+
+
+class TestRequestId:
+    def test_from_a_response(self, backend, mocker):
+        client = mocker.Mock()
+        message = _response([_text_block("done")])
+        message._request_id = "req_011"
+        client.messages.create.return_value = message
+
+        assert backend.make(client).complete(_req(backend)).request_id == "req_011"
+
+    def test_none_when_the_response_has_none(self, backend, mocker):
+        client = mocker.Mock()
+        client.messages.create.return_value = _response([_text_block("done")])
+
+        assert backend.make(client).complete(_req(backend)).request_id is None
+
+    def test_from_a_status_error(self, backend, mocker):
+        request = httpx.Request("POST", "https://anthropic.example.com")
+        response = httpx.Response(
+            500, request=request, headers={"request-id": "req_022"}
+        )
+        error = anthropic.InternalServerError("err", response=response, body=None)
+
+        assert backend.make(mocker.Mock()).error_request_id(error) == "req_022"
+
+    def test_none_for_an_error_without_one(self, backend, mocker):
+        provider = backend.make(mocker.Mock())
+
+        assert provider.error_request_id(_status_error(anthropic.InternalServerError, 500)) is None
+        assert provider.error_request_id(ValueError("bad")) is None
+
+
+def _llm_call_records(caplog):
+    return [r for r in caplog.records if r.getMessage() == "llm_call"]
+
+
+class TestRequestIdInCallLog:
+    """The request id on the ``llm_call`` line, which matches a call to the
+    provider's own records."""
+
+    def test_success_logs_the_response_request_id(self, backend, mocker, caplog):
+        client = mocker.Mock()
+        message = _response([_text_block("done")])
+        message._request_id = "req_011"
+        client.messages.create.return_value = message
+
+        with caplog.at_level(logging.INFO):
+            backend.make(client).complete(_req(backend))
+
+        (record,) = _llm_call_records(caplog)
+        assert record.outcome == "success"
+        assert record.request_id == "req_011"
+
+    def test_error_logs_the_status_error_request_id(self, backend, mocker, caplog):
+        request = httpx.Request("POST", "https://anthropic.example.com")
+        response = httpx.Response(
+            500, request=request, headers={"request-id": "req_022"}
+        )
+        client = mocker.Mock()
+        client.messages.create.side_effect = anthropic.InternalServerError(
+            "err", response=response, body=None
+        )
+
+        with caplog.at_level(logging.INFO), pytest.raises(
+            anthropic.InternalServerError
+        ):
+            backend.make(client).complete(_req(backend))
+
+        (record,) = _llm_call_records(caplog)
+        assert record.outcome == "error"
+        assert record.request_id == "req_022"
 
 
 class TestErrorCode:

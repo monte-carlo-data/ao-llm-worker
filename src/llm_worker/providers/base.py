@@ -2,12 +2,14 @@
 
 import json
 import logging
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from typing import TypeVar
 
+from llm_worker.call_context import call_log_fields
 from llm_worker.contract import ContractRequest
 
 logger = logging.getLogger(__name__)
@@ -101,6 +103,9 @@ class LLMResponse:
     output: dict
     input_tokens: int
     output_tokens: int
+    # The backend's id for the call, for matching a log line to its billing and
+    # support records. None when the backend doesn't return one.
+    request_id: str | None = None
 
 
 class ErrorDisposition(Enum):
@@ -118,6 +123,11 @@ class LLMProvider(ABC):
     A provider translates a single request to its backend and back, and
     classifies its native exceptions. Retry, concurrency, abort handling, and
     result mapping are owned by the executor — not the provider.
+
+    Every backend call a provider makes must go through :meth:`_attributed_call`,
+    directly or through :meth:`_complete_with_temperature_fallback`, so each call
+    logs one ``llm_call`` line attributed to its row. A call that bypasses it is
+    invisible to that attribution.
     """
 
     # Request features this provider supports, published in llm_worker_info. The
@@ -152,6 +162,10 @@ class LLMProvider(ABC):
         which may echo request content."""
         return type(exc).__name__
 
+    def error_request_id(self, exc: BaseException) -> str | None:
+        """The backend's id for a failed call, when ``exc`` carries one."""
+        return None
+
     def _complete_with_temperature_fallback(
         self,
         model: str,
@@ -161,6 +175,7 @@ class LLMProvider(ABC):
         is_rejection: Callable[[ExcT], bool],
         log_event: str,
         omit_temperature: bool = False,
+        resolved_model: str | None = None,
     ) -> T:
         """Shared "try with temperature, learn and retry once without it" state
         machine used by both the Bedrock and Anthropic Messages adapters.
@@ -179,11 +194,16 @@ class LLMProvider(ABC):
         them reject a custom temperature, and their error message may not match
         ``is_rejection``.
         """
+        def logged_call(include_temperature: bool) -> T:
+            return self._attributed_call(
+                model, resolved_model, include_temperature, call
+            )
+
         if omit_temperature:
-            return call(False)
+            return logged_call(False)
         include_temperature = model not in self._omit_temperature
         try:
-            return call(include_temperature)
+            return logged_call(include_temperature)
         except exception_type as exc:
             if not include_temperature or not is_rejection(exc):
                 raise
@@ -191,7 +211,70 @@ class LLMProvider(ABC):
             # without it. Determinism degrades to the model default here.
             logger.warning(log_event, extra={"model": model})
             self._omit_temperature.add(model)
-            return call(False)
+            return logged_call(False)
+
+    def _response_request_id(self, raw_response: object) -> str | None:
+        """The backend's id for a call, read from its raw response."""
+        return None
+
+    def _attributed_call(
+        self,
+        model: str,
+        resolved_model: str | None,
+        include_temperature: bool,
+        call: Callable[[bool], T],
+    ) -> T:
+        """Make one backend call and log it as ``llm_call``: the model, the
+        backend's request id, and the outcome, attributed to the current row.
+        Never the request or response content."""
+        started = time.monotonic()
+        try:
+            raw_response = call(include_temperature)
+        except Exception as exc:
+            self._log_call(
+                model,
+                resolved_model,
+                include_temperature,
+                started,
+                outcome="error",
+                request_id=self.error_request_id(exc),
+                error_code=self.error_code(exc),
+            )
+            raise
+        self._log_call(
+            model,
+            resolved_model,
+            include_temperature,
+            started,
+            outcome="success",
+            request_id=self._response_request_id(raw_response),
+        )
+        return raw_response
+
+    @staticmethod
+    def _log_call(
+        model: str,
+        resolved_model: str | None,
+        include_temperature: bool,
+        started: float,
+        *,
+        outcome: str,
+        request_id: str | None,
+        error_code: str | None = None,
+    ) -> None:
+        fields: dict[str, object] = {
+            **call_log_fields(),
+            "model_id": model,
+            "outcome": outcome,
+            "request_id": request_id,
+            "temperature_sent": include_temperature,
+            "duration_ms": round((time.monotonic() - started) * 1000),
+        }
+        if resolved_model is not None and resolved_model != model:
+            fields["resolved_model"] = resolved_model
+        if error_code is not None:
+            fields["error_code"] = error_code
+        logger.info("llm_call", extra=fields)
 
 
 def omits_temperature(request: ContractRequest) -> bool:

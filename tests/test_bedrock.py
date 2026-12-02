@@ -546,6 +546,42 @@ class TestClassifyError:
         assert provider.classify_error(Exception("boom")) == ErrorDisposition.FAIL_ROW
 
 
+class TestRequestId:
+    def test_from_a_response(self, mocker):
+        mock_boto = mocker.Mock()
+        mock_boto.converse.return_value = {
+            **_text_response(),
+            "ResponseMetadata": {"RequestId": "aws-req-1"},
+        }
+
+        response = _provider(mock_boto).complete(_req())
+
+        assert response.request_id == "aws-req-1"
+
+    def test_none_when_the_response_has_none(self, mocker):
+        mock_boto = mocker.Mock()
+        mock_boto.converse.return_value = _text_response()
+
+        assert _provider(mock_boto).complete(_req()).request_id is None
+
+    def test_from_a_client_error(self, mocker):
+        error = ClientError(
+            {
+                "Error": {"Code": "ValidationException", "Message": "bad"},
+                "ResponseMetadata": {"RequestId": "aws-req-2"},
+            },
+            "Converse",
+        )
+
+        assert _provider(mocker.Mock()).error_request_id(error) == "aws-req-2"
+
+    def test_none_for_an_error_without_one(self, mocker):
+        provider = _provider(mocker.Mock())
+
+        assert provider.error_request_id(_client_error("ValidationException")) is None
+        assert provider.error_request_id(ValueError("bad")) is None
+
+
 class TestErrorCode:
     def test_client_error_uses_botocore_code(self, mocker):
         provider = _provider(mocker.Mock())
