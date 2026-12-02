@@ -537,6 +537,26 @@ class TestThrottle:
         # Only throttles are reported to the gate, not other errors.
         gate.on_throttle.assert_not_called()
 
+    def test_model_paused_between_retry_attempts_defers_the_row(self, mocker):
+        def always(*a):
+            raise _Retryable("transient")
+
+        gate = mocker.Mock(spec=ThrottleGate)
+        # Not paused for the first attempt, paused by the second.
+        gate.remaining_pause.side_effect = [0.0, 5.0]
+        gate.now.return_value = 0.0
+        gate.max_pause = 0.0
+        provider = FakeProvider(always)
+
+        result = _executor(
+            provider, retry_max_attempts=3, throttle_gate=gate
+        ).invoke(_make_input())
+
+        assert result == Deferred(
+            BATCH_1, ROW_1, "model-1", reason=DeferralReason.MODEL_PAUSED
+        )
+        assert provider.calls == 1
+
     def test_abort_wins_over_deferral(self):
         abort_event = threading.Event()
 
@@ -615,7 +635,9 @@ class TestThrottle:
 
         def auth_fail_on_model_2(request):
             called_models.append(request.model_id)
-            time.sleep(0.1)  # let the model-1 rows reach the pause first
+            # The model-1 rows are deferred before this auth failure aborts
+            # the batch.
+            time.sleep(0.1)
             raise _Auth("bad credentials")
 
         inputs = [
@@ -835,13 +857,14 @@ class TestThrottleRowAgeIsCurrent:
         assert result.error == "throttled and older than 600 seconds"
 
     def test_old_row_defers_during_a_pause_then_gets_its_call_on_a_later_turn(self):
-        gate = ThrottleGate(0.2, 0.2)
-        gate.on_throttle("model-1", call_started_at=gate.now())
+        clock = _FakeClock()
+        gate = ThrottleGate(0.2, 0.2, clock=clock)
+        gate.on_throttle("model-1", call_started_at=clock())
         provider = FakeProvider()
         executor = _executor(provider, max_workers=1, throttle_gate=gate)
 
         first = executor.invoke(_make_input(age_seconds=700))
-        time.sleep(0.25)
+        clock.advance(0.25)
         later = executor.invoke(_make_input(age_seconds=700))
 
         assert first == Deferred(

@@ -133,15 +133,15 @@ class TestGetPendingBatches:
 
 class TestPendingBatchDeadlines:
     def test_earliest_deadline_first_across_waits(self, ch_client, wait_column):
-        span, monitor, older_monitor = uuid4(), uuid4(), uuid4()
-        # Deadlines: span sample in 140 s, monitor in 750 s, older monitor in 50 s.
-        _insert_pending_at(ch_client, span, 100, max_wait_seconds=240)
-        _insert_pending_at(ch_client, monitor, 100, max_wait_seconds=850)
-        _insert_pending_at(ch_client, older_monitor, 800, max_wait_seconds=850)
+        short, long, older_long = uuid4(), uuid4(), uuid4()
+        # Deadlines: short in 140 s, long in 750 s, older long in 50 s.
+        _insert_pending_at(ch_client, short, 100, max_wait_seconds=240)
+        _insert_pending_at(ch_client, long, 100, max_wait_seconds=850)
+        _insert_pending_at(ch_client, older_long, 800, max_wait_seconds=850)
 
         pending = ch_client.get_pending_batches()
 
-        assert [p.batch_id for p in pending] == [older_monitor, span, monitor]
+        assert [p.batch_id for p in pending] == [older_long, short, long]
         assert [p.deadline_recorded for p in pending] == [True, True, True]
         assert not any(p.past_deadline for p in pending)
 

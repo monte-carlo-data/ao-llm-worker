@@ -13,6 +13,7 @@ from uuid import UUID
 import pytest
 from botocore.exceptions import ClientError
 
+from tests.service_helpers import run_batch_to_end
 from llm_worker.clickhouse import LLMInput
 from llm_worker.config import BedrockConfig
 from llm_worker.executor import BatchExecutor
@@ -156,6 +157,6 @@ def test_the_service_passes_its_database() -> None:
         stop_event=threading.Event(),
     )
 
-    service.process_single_batch(BATCH)
+    run_batch_to_end(service, BATCH)
 
     assert executor.process_batch_iter.call_args.kwargs == {"database": DATABASE}

@@ -6,13 +6,15 @@ from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
-from clickhouse_connect.driver.exceptions import ClickHouseError
+from clickhouse_connect.driver.exceptions import ClickHouseError, OperationalError
 
 from llm_worker.clickhouse import LLMInput, LLMResult, PendingBatch
 from llm_worker.config import BedrockConfig
 from llm_worker.executor import BatchExecutor, Deferred, DeferralReason
-from tests.service_helpers import OneTenantService
+from tests.service_helpers import OneTenantService, run_batch_to_end
 from llm_worker.main import (
+    DEADLINE_PASSED_ERROR,
+    BATCH_STATE_RETENTION_SECONDS,
     WORKER_INFO_REPUBLISH_SECONDS,
     BatchTurn,
     WORKER_INFO_RETRY_SECONDS,
@@ -114,7 +116,7 @@ class TestPollingLoop:
 
         assert elapsed >= 0.15
 
-    def test_processes_multiple_batches(self):
+    def test_each_pass_works_the_earliest_batch_left(self):
         ch = MagicMock()
         call_count = 0
 
@@ -123,6 +125,8 @@ class TestPollingLoop:
             call_count += 1
             if call_count == 1:
                 return _pending(BATCH_1, BATCH_2)
+            if call_count == 2:
+                return _pending(BATCH_2)  # the first pass completed batch 1
             signal.raise_signal(signal.SIGTERM)
             return []
 
@@ -225,7 +229,7 @@ class TestBatchWrites:
         executor.process_batch_iter.return_value = iter([result])
         service = _make_service(ch_mock=ch, executor_mock=executor)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         ch.write_results.assert_called_once_with([result])
 
@@ -239,7 +243,7 @@ class TestBatchWrites:
         ch.write_results.side_effect = [ClickHouseError("connection lost"), None]
         service = _make_service(ch_mock=ch, executor_mock=executor, poll_interval=0.01)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         assert ch.write_results.call_count == 2
 
@@ -254,7 +258,7 @@ class TestBatchWrites:
         service = _make_service(ch_mock=ch, executor_mock=executor, poll_interval=0.01)
 
         with pytest.raises(RuntimeError, match="bug"):
-            service.process_single_batch(BATCH_1)
+            run_batch_to_end(service, BATCH_1)
 
         assert ch.write_results.call_count == 1
 
@@ -276,7 +280,7 @@ class TestDeferredRows:
         )
         service = _make_service(ch_mock=ch, executor_mock=executor)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         ch.write_results.assert_called_once_with([self._complete(1)])
 
@@ -288,7 +292,7 @@ class TestDeferredRows:
         executor.process_batch_iter.return_value = iter([self._deferred(1)])
         service = _make_service(ch_mock=ch, executor_mock=executor)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         ch.write_batch_status.assert_not_called()
         ch.write_results.assert_not_called()
@@ -301,7 +305,7 @@ class TestDeferredRows:
         executor.process_batch_iter.return_value = iter([self._deferred(1)])
         service = _make_service(ch_mock=ch, executor_mock=executor)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         assert ch.get_batch_rows.call_count == 1
 
@@ -313,7 +317,7 @@ class TestDeferredRows:
         executor.process_batch_iter.return_value = iter([self._complete(1)])
         service = _make_service(ch_mock=ch, executor_mock=executor)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         assert ch.write_batch_status.call_args.args[1] == "complete"
 
@@ -327,7 +331,7 @@ class TestDeferredRows:
         )
         service = _make_service(ch_mock=ch, executor_mock=executor)
 
-        assert service.process_single_batch(BATCH_1) == BatchTurn(
+        assert run_batch_to_end(service, BATCH_1) == BatchTurn(
             TurnStatus.DEFERRED, deferred_rows=2, results_written=1
         )
 
@@ -346,7 +350,7 @@ class TestDeferredRows:
 
         executor.process_batch_iter.side_effect = page
 
-        assert service.process_single_batch(BATCH_1) == BatchTurn(
+        assert run_batch_to_end(service, BATCH_1) == BatchTurn(
             TurnStatus.INTERRUPTED, deferred_rows=1, results_written=1
         )
         ch.write_batch_status.assert_not_called()
@@ -359,7 +363,7 @@ class TestDeferredRows:
         executor.process_batch_iter.return_value = iter([self._complete(1)])
         service = _make_service(ch_mock=ch, executor_mock=executor)
 
-        assert service.process_single_batch(BATCH_1) == BatchTurn(
+        assert run_batch_to_end(service, BATCH_1) == BatchTurn(
             TurnStatus.COMPLETED, results_written=1
         )
 
@@ -459,7 +463,7 @@ class TestIdleWait:
         )
 
         def poll():
-            if ch.get_pending_batches.call_count > 1:
+            if ch.get_pending_batches.call_count > 3:
                 service.stop()
                 return []
             return _pending(BATCH_1)
@@ -468,24 +472,29 @@ class TestIdleWait:
 
         service.run()
 
+        # A pass gives the batch one page; passes that wrote follow each other
+        # without a wait: page 1, page 2, then the empty fetch that completes it.
         assert ch.write_results.call_count == 2
-        # The only wait is the idle one after the second, empty poll.
+        ch.write_batch_status.assert_called_once()
+        # The only wait is the idle one after the last, empty poll.
         assert waits.call_count == 1
 
-    def test_forgets_started_batches_that_are_no_longer_pending(self, mocker):
+    def test_forgets_batch_state_older_than_its_retention(self):
         ch = MagicMock()
-        service, _ = self._service(mocker, ch, [])
-        service._started_batches.update({BATCH_1, BATCH_2})
+        ch.get_pending_batches.return_value = []
+        worker = _make_service(ch_mock=ch).tenant
+        old = time.monotonic() - BATCH_STATE_RETENTION_SECONDS - 1
+        recent = time.monotonic()
+        worker._started_batches.update({BATCH_1: old, BATCH_2: recent})
+        worker._quarantined.update({BATCH_1: old, BATCH_2: recent})
+        worker._failures.update({BATCH_1: (2, old), BATCH_2: (1, recent)})
 
-        def poll():
-            service.stop()
-            return _pending(BATCH_2)
+        worker.take_tenant_turn()
 
-        ch.get_pending_batches.side_effect = poll
-
-        service.run()
-
-        assert service._started_batches == {BATCH_2}
+        # A batch missing from one size-limited fetch is still remembered.
+        assert list(worker._started_batches) == [BATCH_2]
+        assert list(worker._quarantined) == [BATCH_2]
+        assert list(worker._failures) == [BATCH_2]
 
     def test_waits_when_every_batch_in_a_pass_was_interrupted(self, mocker):
         ch = MagicMock()
@@ -535,7 +544,7 @@ class TestStopBetweenPages:
 
         executor.process_batch_iter.side_effect = first_page
 
-        assert service.process_single_batch(BATCH_1) == BatchTurn(
+        assert run_batch_to_end(service, BATCH_1) == BatchTurn(
             TurnStatus.INTERRUPTED, results_written=1
         )
         assert ch.get_batch_rows.call_count == 1
@@ -565,7 +574,7 @@ class TestBatchPaging:
         ch.get_batch_counts.return_value = (3, 2, 1)
         service = _make_service(ch_mock=ch, executor_mock=executor)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         assert ch.get_batch_rows.call_count == 3
         assert executor.process_batch_iter.call_count == 2
@@ -578,7 +587,7 @@ class TestBatchPaging:
         ch.get_batch_counts.return_value = (0, 0, 0)
         service = _make_service(ch_mock=ch, executor_mock=executor)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         executor.process_batch_iter.assert_not_called()
         ch.write_results.assert_not_called()
@@ -592,7 +601,7 @@ class TestBatchPaging:
         executor.process_batch_iter.return_value = iter([result])
         service = _make_service(ch_mock=ch, executor_mock=executor)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         assert ch.get_batch_rows.call_count == 2
         assert executor.process_batch_iter.call_count == 1
@@ -685,7 +694,7 @@ class TestBatchStatusWrite:
         executor.process_batch_iter.return_value = iter(results)
         service = _make_service(ch_mock=ch, executor_mock=executor)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         ch.write_batch_status.assert_called_once_with(BATCH_1, "complete", 2, 2, 0)
 
@@ -702,7 +711,7 @@ class TestBatchStatusWrite:
         executor.process_batch_iter.return_value = iter(results)
         service = _make_service(ch_mock=ch, executor_mock=executor)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         ch.write_batch_status.assert_called_once_with(BATCH_1, "complete", 3, 2, 1)
 
@@ -713,7 +722,7 @@ class TestBatchStatusWrite:
         ch.get_batch_counts.return_value = (0, 0, 0)
         service = _make_service(ch_mock=ch, executor_mock=executor)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         ch.write_batch_status.assert_called_once_with(BATCH_1, "complete", 0, 0, 0)
 
@@ -724,7 +733,7 @@ class TestBatchStatusWrite:
         ch.get_batch_counts.return_value = (3, 2, 1)
         service = _make_service(ch_mock=ch, executor_mock=executor)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         executor.process_batch_iter.assert_not_called()
         ch.write_batch_status.assert_called_once_with(BATCH_1, "complete", 3, 2, 1)
@@ -742,7 +751,7 @@ class TestBatchStatusWrite:
         ]
         service = _make_service(ch_mock=ch, executor_mock=executor, poll_interval=0.01)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         assert ch.write_batch_status.call_count == 2
 
@@ -757,7 +766,7 @@ class TestBatchStatusWrite:
         service = _make_service(ch_mock=ch, executor_mock=executor, poll_interval=0.01)
 
         with pytest.raises(RuntimeError, match="bug"):
-            service.process_single_batch(BATCH_1)
+            run_batch_to_end(service, BATCH_1)
 
     def test_multi_page_writes_single_status(self):
         ch = MagicMock()
@@ -777,7 +786,7 @@ class TestBatchStatusWrite:
         ch.get_batch_counts.return_value = (3, 2, 1)
         service = _make_service(ch_mock=ch, executor_mock=executor)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         ch.write_batch_status.assert_called_once_with(BATCH_1, "complete", 3, 2, 1)
 
@@ -963,46 +972,130 @@ class TestWorkerInfoPublishing:
         service = _make_service(ch_mock=ch, executor_mock=executor)
         service._maybe_publish_worker_info()
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         assert ch.write_worker_info.call_count == 2
 
 
 class TestPollLoopErrorHandling:
-    def test_a_batch_whose_turn_raises_is_quarantined(self, caplog):
-        caplog.set_level(logging.INFO, logger="llm_worker.main")
+    """A failing batch ends its tenant's turn, and is set aside only after
+    repeated failures that aren't transient."""
+
+    @staticmethod
+    def _worker(pending, failing: dict[UUID, Exception]):
         ch = MagicMock()
-        ch.get_batch_rows.side_effect = lambda batch_id: (
-            [MagicMock()] if batch_id == BATCH_1 or not ch.write_results.called else []
-        )
+        ch.database = "tenant_a"
+        ch.get_pending_batches.side_effect = lambda: pending()
+
+        def get_batch_rows(batch_id):
+            if batch_id in failing:
+                raise failing[batch_id]
+            return []
+
+        ch.get_batch_rows.side_effect = get_batch_rows
         ch.get_batch_counts.return_value = (1, 1, 0)
-        executor = MagicMock()
+        ch.fail_remaining_rows.return_value = 1
+        return _make_service(ch_mock=ch).tenant, ch
 
-        def process(rows, database=None):
-            if ch.get_batch_rows.call_args.args[0] == BATCH_1:
-                raise RuntimeError("bug in executor")
-            return iter([_complete(2)])
+    @staticmethod
+    def _errors(caplog):
+        return [r for r in caplog.records if r.getMessage() == "tenant_error"]
 
-        executor.process_batch_iter.side_effect = process
-        service = _make_service(ch_mock=ch, executor_mock=executor, poll_interval=0.01)
+    @staticmethod
+    def _fetched(ch):
+        return [c.args[0] for c in ch.get_batch_rows.call_args_list]
 
-        def poll():
-            if ch.get_pending_batches.call_count > 2:
-                service.stop()
-            return _pending(BATCH_1, BATCH_2)
+    def test_a_failing_batch_ends_the_tenants_turn(self, caplog):
+        worker, ch = self._worker(
+            lambda: _pending(BATCH_1, BATCH_2), {BATCH_1: RuntimeError("bug")}
+        )
 
-        ch.get_pending_batches.side_effect = poll
+        turn = worker.take_tenant_turn()
 
-        service.run()
+        assert turn.errored and not turn.wrote
+        assert self._fetched(ch) == [BATCH_1]  # batch 2 waits for the next pass
+        (error,) = self._errors(caplog)
+        assert (error.batch_id, error.error_type) == (str(BATCH_1), "RuntimeError")
+        assert (error.consecutive_failures, error.quarantined) == (1, False)
+        assert "bug" not in caplog.text
 
-        # Batch 1 raised once and was then skipped; batch 2 completed.
-        fetched = [c.args[0] for c in ch.get_batch_rows.call_args_list]
-        assert fetched.count(BATCH_1) == 1
-        assert {c.args[0] for c in ch.write_batch_status.call_args_list} == {BATCH_2}
-        (error,) = [r for r in caplog.records if r.getMessage() == "tenant_error"]
-        assert error.batch_id == str(BATCH_1)
-        assert error.error_type == "RuntimeError"
-        assert "bug in executor" not in caplog.text
+    def test_a_batch_is_set_aside_after_three_failures(self, caplog):
+        worker, ch = self._worker(
+            lambda: _pending(BATCH_1), {BATCH_1: RuntimeError("bug")}
+        )
+
+        for _ in range(4):
+            worker.take_tenant_turn()
+
+        assert self._fetched(ch) == [BATCH_1] * 3  # not fetched on the 4th turn
+        assert [(e.consecutive_failures, e.quarantined) for e in self._errors(caplog)] == [
+            (1, False),
+            (2, False),
+            (3, True),
+        ]
+
+    def test_a_success_resets_the_count(self):
+        failing = {BATCH_1: RuntimeError("bug")}
+        worker, ch = self._worker(lambda: _pending(BATCH_1), failing)
+
+        worker.take_tenant_turn()
+        worker.take_tenant_turn()
+        del failing[BATCH_1]
+        worker.take_tenant_turn()  # succeeds
+        failing[BATCH_1] = RuntimeError("bug")
+        worker.take_tenant_turn()
+        worker.take_tenant_turn()
+        worker.take_tenant_turn()
+
+        # Two failures, a success, then three more fetches: still not set aside.
+        assert self._fetched(ch).count(BATCH_1) == 6
+
+    def test_transient_errors_never_set_a_batch_aside(self, caplog):
+        worker, ch = self._worker(
+            lambda: _pending(BATCH_1), {BATCH_1: OperationalError("connection reset")}
+        )
+
+        for _ in range(5):
+            worker.take_tenant_turn()
+
+        assert self._fetched(ch) == [BATCH_1] * 5
+        assert {(e.transient, e.consecutive_failures) for e in self._errors(caplog)} == {
+            (True, 0)
+        }
+
+    def test_a_set_aside_batch_is_closed_out_once_its_grace_passes(self):
+        due = {"seconds_past": -100}
+        worker, ch = self._worker(
+            lambda: [PendingBatch(BATCH_1, due["seconds_past"], True)],
+            {BATCH_1: RuntimeError("bug")},
+        )
+        for _ in range(3):
+            worker.take_tenant_turn()
+        ch.get_batch_rows.reset_mock()
+
+        worker.take_tenant_turn()  # still inside its deadline: skipped
+        due["seconds_past"] = 500
+        turn = worker.take_tenant_turn()
+
+        ch.get_batch_rows.assert_not_called()
+        ch.fail_remaining_rows.assert_called_once_with(BATCH_1, DEADLINE_PASSED_ERROR)
+        assert ch.write_batch_status.call_args.args[:2] == (BATCH_1, "complete")
+        assert turn.completed
+        assert BATCH_1 not in worker._quarantined
+
+    def test_a_set_aside_batch_missing_from_one_fetch_stays_set_aside(self):
+        fetch = {"batches": _pending(BATCH_1)}
+        worker, ch = self._worker(lambda: fetch["batches"], {BATCH_1: RuntimeError("bug")})
+        for _ in range(3):
+            worker.take_tenant_turn()
+        ch.get_batch_rows.reset_mock()
+
+        fetch["batches"] = _pending(BATCH_2)  # batch 1 falls outside the fetch limit
+        worker.take_tenant_turn()
+        fetch["batches"] = _pending(BATCH_1, BATCH_2)
+        worker.take_tenant_turn()
+
+        assert BATCH_1 not in self._fetched(ch)
 
 
 class TestSigtermDuringThrottlePause:
@@ -1064,8 +1157,9 @@ class TestPassMovesPastAPausedBatch:
             stop_event=stop_event,
             max_row_age_seconds=600,
         )
+        paused_row = LLMInput(BATCH_1, UUID(int=1), "paused-model", "a", "{}", "")
         pages = {
-            BATCH_1: [[LLMInput(BATCH_1, UUID(int=1), "paused-model", "a", "{}", "")]],
+            BATCH_1: [[paused_row] for _ in range(3)],
             BATCH_2: [
                 [LLMInput(BATCH_2, UUID(int=2), "other-model", "b", "{}", "")],
                 [LLMInput(BATCH_2, UUID(int=3), "other-model", "c", "{}", "")],
@@ -1086,7 +1180,7 @@ class TestPassMovesPastAPausedBatch:
         )
 
         def poll():
-            if ch.get_pending_batches.call_count > 1:
+            if ch.get_pending_batches.call_count > 3:
                 service.stop()
                 return []
             return _pending(BATCH_1, BATCH_2)
@@ -1095,9 +1189,9 @@ class TestPassMovesPastAPausedBatch:
 
         service.run()
 
-        # The paused batch is fetched once and left; the second batch runs all
-        # its pages and completes in the same pass.
-        assert fetched == [BATCH_1, BATCH_2, BATCH_2, BATCH_2]
+        # Each pass, the paused batch defers without holding the tenant's turn,
+        # which goes to the second batch: its two pages, then its completion.
+        assert fetched == [BATCH_1, BATCH_2] * 3
         written = [r.row_id for c in ch.write_results.call_args_list for r in c.args[0]]
         assert written == [UUID(int=2), UUID(int=3)]
         ch.write_batch_status.assert_called_once_with(BATCH_2, "complete", 2, 2, 0)

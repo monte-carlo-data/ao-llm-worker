@@ -11,12 +11,7 @@ from collections.abc import Callable, Iterable
 from clickhouse_connect.driver.exceptions import ClickHouseError
 
 from llm_worker.clickhouse import ClickHouseClient
-from llm_worker.errors import (
-    ACCESS_DENIED,
-    AUTHENTICATION_FAILED,
-    clickhouse_code,
-    error_fields,
-)
+from llm_worker.errors import ACCESS_DENIED, clickhouse_code, error_fields, is_fatal
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +80,7 @@ class TenantRegistry:
         try:
             databases = discover_tenants(self._discovery_client)
         except ClickHouseError as exc:
-            if clickhouse_code(exc) == AUTHENTICATION_FAILED:
+            if is_fatal(exc):
                 raise
             logger.error("tenant_discovery_failed", extra=error_fields(exc))
             return False

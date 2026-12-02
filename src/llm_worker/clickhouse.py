@@ -79,8 +79,7 @@ class ClickHouseClient:
         self._pending_batch_limit = pending_batch_limit
         self._batch_page_size = batch_page_size
         self._warned_no_capabilities_column = False
-        # Whether each (table, column) exists, cached because schema changes are
-        # rare. Cleared each time the worker info is written.
+        # (table, column) -> exists; cleared in write_worker_info.
         self._columns: dict[tuple[str, str], bool] = {}
         if client:
             self._client = client
