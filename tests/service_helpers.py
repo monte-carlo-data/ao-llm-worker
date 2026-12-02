@@ -2,8 +2,11 @@
 
 from unittest.mock import MagicMock
 
+from dataclasses import replace
+from uuid import UUID
+
 from llm_worker.clickhouse import ClickHouseClient
-from llm_worker.main import LLMWorkerService, TenantWorker
+from llm_worker.main import BatchTurn, LLMWorkerService, TenantWorker, TurnStatus
 from llm_worker.tenants import TenantRegistry
 
 TENANT = "tenant_a"
@@ -31,3 +34,18 @@ class OneTenantService(LLMWorkerService):
 
     def __getattr__(self, name: str):
         return getattr(self.tenant, name)
+
+
+def run_batch_to_end(worker: TenantWorker | OneTenantService, batch_id: UUID) -> BatchTurn:
+    """Process pages of one batch until it completes, defers or is interrupted.
+
+    The service gives a batch one page per pass; tests of what a batch's pages
+    do call this instead of running passes. The returned turn counts the
+    results written across every page.
+    """
+    results_written = 0
+    while True:
+        turn = worker.process_batch_page(batch_id)
+        results_written += turn.results_written
+        if turn.status is not TurnStatus.PAGE_WRITTEN:
+            return replace(turn, results_written=results_written)

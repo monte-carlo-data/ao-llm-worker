@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 # The main thread waits on row futures in slices of this length. Python runs
 # signal handlers on the main thread, and an untimed wait may not wake for a
 # signal on every platform, so SIGTERM could otherwise go unhandled until a row
-# finishes, which can be a whole throttle pause.
+# finishes, which can be a retry backoff or a slow call.
 _FUTURES_WAIT_SLICE_SECONDS = 0.5
 
 
@@ -63,15 +63,16 @@ class DeferralReason(Enum):
 
 @dataclass(frozen=True)
 class Deferred:
-    """A row left without a result, because the backend throttled it or the
-    worker is stopping. The batch stays pending and a later turn fetches it
-    again."""
+    """A row left without a result, because the backend throttled it, its model
+    is paused, or the worker is stopping. The batch stays pending and a later
+    turn fetches it again."""
 
     batch_id: UUID
     row_id: UUID
     model_id: str
     reason: DeferralReason = DeferralReason.THROTTLED
-    # The provider's error code for a throttle; empty when stopping.
+    # The provider's error code for a throttle; empty unless the row was
+    # throttled.
     error_code: str = field(default="", compare=False)
 
 
@@ -101,8 +102,8 @@ class BatchExecutor:
         self._retry_max_backoff = retry_max_backoff
         # Shared by every executor thread, and built from the worker's settings.
         self._gate = throttle_gate
-        # Set when the worker is stopping; wakes threads waiting out a pause or a
-        # retry backoff. The worker's signal handler sets this same event.
+        # Set when the worker is stopping; wakes threads waiting out a retry
+        # backoff. The worker's signal handler sets this same event.
         self._stop_event = stop_event
 
     def _error_fields(self, exc: BaseException | None) -> dict[str, str | int]:
@@ -336,10 +337,11 @@ class BatchExecutor:
                 error="",
             )
         except _Stopped:
-            # Stopping (during a pause or a retry backoff): defer, don't fail.
+            # Stopping (before a call or during a retry backoff): defer, don't fail.
             return self._deferred(input_row, DeferralReason.STOPPING)
         except _Paused:
-            # Never failed for its age: the row hasn't had a call yet.
+            # A row is never failed for its age while its model is paused,
+            # whether or not an earlier attempt already ran.
             return self._deferred(input_row, DeferralReason.MODEL_PAUSED)
         except _Aborted:
             return self._aborted_result(input_row)

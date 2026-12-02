@@ -22,7 +22,7 @@ from clickhouse_connect.driver.exceptions import DatabaseError
 from llm_worker.clickhouse import ClickHouseClient
 from llm_worker.config import BedrockConfig, ClickHouseConfig
 from llm_worker.executor import BatchExecutor
-from llm_worker.main import LLMWorkerService, WorkerInfo
+from llm_worker.main import DEADLINE_PASSED_ERROR, LLMWorkerService, WorkerInfo
 from llm_worker.providers.bedrock import BedrockProvider
 from llm_worker.tenants import TenantRegistry, discover_tenants
 from llm_worker.throttle import ThrottleGate
@@ -108,6 +108,22 @@ def _seed(admin: Client, database: str, batch_id: UUID) -> list[UUID]:
     return row_ids
 
 
+def _seed_overdue(admin: Client, database: str, batch_id: UUID, age_seconds: int) -> list[UUID]:
+    """Like ``_seed``, but the pending row was created ``age_seconds`` ago on the
+    server's clock and records no wait, so it runs on both schemas."""
+    row_ids = [uuid.uuid4() for _ in range(ROWS_PER_TENANT)]
+    admin.insert(
+        f"{database}.llm_inputs",
+        [[batch_id, row_id, "model-1", "hello", "{}", ""] for row_id in row_ids],
+        column_names=["batch_id", "row_id", "model_id", "prompt", "params", "tool_config"],
+    )
+    admin.command(
+        f"INSERT INTO {database}.llm_batches (batch_id, status, created_at)"
+        f" VALUES ('{batch_id}', 'pending', now() - {age_seconds})"
+    )
+    return row_ids
+
+
 def _service(install: Install) -> LLMWorkerService:
     boto = MagicMock()
     boto.converse.return_value = {
@@ -135,6 +151,14 @@ def _service(install: Install) -> LLMWorkerService:
         worker_info=WorkerInfo("aws", "bedrock", BedrockProvider.capabilities),
         stop_event=stop_event,
     )
+
+
+def _run_until_idle(service: LLMWorkerService, max_passes: int = 10) -> None:
+    """Run passes until one writes nothing, as the worker does before it idles."""
+    for _ in range(max_passes):
+        if not service._run_pass():
+            return
+    raise AssertionError(f"still writing after {max_passes} passes")
 
 
 def _result_row_ids(admin: Client, database: str) -> set[UUID]:
@@ -195,13 +219,30 @@ class TestServing:
         rows_a = _seed(install.admin, a, batch_a)
         _seed(install.admin, b, batch_b)
 
-        assert _service(install)._run_pass() is True
+        _run_until_idle(_service(install))
 
         assert _result_row_ids(install.admin, a) == set(rows_a)
         assert _is_complete(install.admin, a, batch_a)
         # B isn't granted, so the worker never touched it.
         assert _result_row_ids(install.admin, b) == set()
         assert not _is_complete(install.admin, b, batch_b)
+
+    def test_an_overdue_batch_is_closed_out_as_the_restricted_user(self, install):
+        a, _ = install.tenants
+        install.grant(a)
+        batch = uuid.uuid4()
+        rows = _seed_overdue(install.admin, a, batch, 1200)
+
+        _run_until_idle(_service(install))
+
+        results = install.admin.query(
+            f"SELECT row_id, status, error FROM {a}.llm_results"
+        ).result_rows
+        assert {row_id for row_id, _, _ in results} == set(rows)
+        assert {(status, error) for _, status, error in results} == {
+            ("failed", DEADLINE_PASSED_ERROR)
+        }
+        assert _is_complete(install.admin, a, batch)
 
     def test_two_tenants_stay_apart(self, install):
         a, b = install.tenants
@@ -211,7 +252,7 @@ class TestServing:
         rows_a = _seed(install.admin, a, batch_a)
         rows_b = _seed(install.admin, b, batch_b)
 
-        assert _service(install)._run_pass() is True
+        _run_until_idle(_service(install))
 
         assert _result_row_ids(install.admin, a) == set(rows_a)
         assert _result_row_ids(install.admin, b) == set(rows_b)
@@ -228,17 +269,18 @@ class TestServing:
         install.grant(a)
         install.grant(b)
         service = _service(install)
-        service._run_pass()  # both tenants served once
+        _run_until_idle(service)  # both tenants served
         batch_a, batch_b = uuid.uuid4(), uuid.uuid4()
         rows_a = _seed(install.admin, a, batch_a)
         _seed(install.admin, b, batch_b)
         # B still holds llm_batches but loses its inputs: its turn is denied.
         install.admin.command(f"REVOKE SELECT ON {b}.llm_inputs FROM {install.user}")
 
-        service._run_pass()
+        _run_until_idle(service)
 
         assert _result_row_ids(install.admin, a) >= set(rows_a)
         assert _is_complete(install.admin, a, batch_a)
         assert not _is_complete(install.admin, b, batch_b)
-        (error,) = [r for r in caplog.records if r.getMessage() == "tenant_error"]
-        assert (error.database, error.clickhouse_code) == (b, 497)
+        errors = [r for r in caplog.records if r.getMessage() == "tenant_error"]
+        assert errors
+        assert {(e.database, e.clickhouse_code) for e in errors} == {(b, 497)}

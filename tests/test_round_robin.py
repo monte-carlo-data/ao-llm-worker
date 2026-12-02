@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
+from botocore.exceptions import ClientError
 from clickhouse_connect.driver.exceptions import DatabaseError
 
 from llm_worker.clickhouse import LLMInput, LLMResult, PendingBatch
@@ -33,8 +34,8 @@ def _pending(*batch_ids: UUID) -> list[PendingBatch]:
     return [PendingBatch(b, -100, True) for b in batch_ids]
 
 
-def _row(batch_id: UUID, n: int) -> LLMInput:
-    return LLMInput(batch_id, UUID(int=batch_id.int * 100 + n), "model-1", "hi", "{}", "")
+def _row(batch_id: UUID, n: int, prompt: str = "hi") -> LLMInput:
+    return LLMInput(batch_id, UUID(int=batch_id.int * 100 + n), "model-1", prompt, "{}", "")
 
 
 class _Tenant:
@@ -110,7 +111,7 @@ class TestRotation:
             [[TENANT_A, TENANT_B]],
             lambda d: tenants[d].client,
             _completing_executor(),
-            passes=1,
+            passes=3,
         )
 
         service.run()
@@ -118,6 +119,36 @@ class TestRotation:
         assert [d for d, _ in fetched] == [
             TENANT_A, TENANT_B, TENANT_A, TENANT_B, TENANT_A, TENANT_B,
         ]
+
+    def test_a_backlog_in_one_tenant_does_not_hold_back_new_work_in_another(self):
+        fetched: list = []
+        tenants = {
+            TENANT_A: _Tenant(TENANT_A, BATCH_A, 5, fetched),
+            TENANT_B: _Tenant(TENANT_B, BATCH_B, 1, fetched),
+        }
+        b_pending = []
+        tenants[TENANT_B].client.get_pending_batches.side_effect = lambda: list(b_pending)
+        a_rows = tenants[TENANT_A].client.get_batch_rows.side_effect
+
+        def a_get_batch_rows(batch_id):
+            b_pending[:] = _pending(BATCH_B)  # B's batch arrives during A's work
+            return a_rows(batch_id)
+
+        tenants[TENANT_A].client.get_batch_rows.side_effect = a_get_batch_rows
+        service, _ = _service(
+            [[TENANT_A, TENANT_B]],
+            lambda d: tenants[d].client,
+            _completing_executor(),
+            passes=6,
+        )
+
+        service.run()
+
+        a_fetches = [i for i, (d, _) in enumerate(fetched) if d == TENANT_A]
+        b_first = next(i for i, (d, _) in enumerate(fetched) if d == TENANT_B)
+        # B is served after A's first page, long before A's five pages are done.
+        assert b_first == 1
+        assert b_first < a_fetches[4]
 
     def test_writes_go_only_to_the_tenants_own_client(self):
         fetched: list = []
@@ -133,7 +164,7 @@ class TestRotation:
             [[TENANT_A, TENANT_B]],
             lambda d: tenants[d].client,
             _completing_executor(),
-            passes=1,
+            passes=2,
         )
 
         service.run()
@@ -142,8 +173,8 @@ class TestRotation:
         written_a = [r.batch_id for c in a.write_results.call_args_list for r in c.args[0]]
         assert written_a == [BATCH_A]
         b.write_results.assert_not_called()
-        assert [c.args[0] for c in a.write_batch_status.call_args_list] == [BATCH_A]
-        assert [c.args[0] for c in b.write_batch_status.call_args_list] == [BATCH_B]
+        assert {c.args[0] for c in a.write_batch_status.call_args_list} == {BATCH_A}
+        assert {c.args[0] for c in b.write_batch_status.call_args_list} == {BATCH_B}
         a.fail_remaining_rows.assert_not_called()
         assert b.fail_remaining_rows.call_args.args[0] == BATCH_B
 
@@ -283,7 +314,7 @@ def test_every_batch_record_carries_its_tenants_database():
         [[TENANT_A, TENANT_B]],
         lambda d: tenants[d].client,
         _completing_executor(),
-        passes=1,
+        passes=2,
     )
     handler = _FormattedLines()
     root = logging.getLogger()
@@ -300,6 +331,77 @@ def test_every_batch_record_carries_its_tenants_database():
         batch = UUID(record["mcd"]["batch_id"])
         expected = TENANT_A if batch == BATCH_A else TENANT_B
         assert record["mcd"]["database"] == expected
+
+
+def test_every_row_and_model_call_record_carries_its_tenants_database():
+    """Records logged on the executor's pool threads carry the tenant's database."""
+    fetched: list = []
+    tenants = {
+        TENANT_A: _Tenant(TENANT_A, BATCH_A, 0, fetched),
+        TENANT_B: _Tenant(TENANT_B, BATCH_B, 0, fetched),
+    }
+    owner = {BATCH_A.int: TENANT_A, BATCH_B.int: TENANT_B}
+    for tenant in tenants.values():
+        # One page of two rows; the second row's prompt makes its model call fail.
+        page = [
+            _row(tenant.batch_id, 0),
+            _row(tenant.batch_id, 1, prompt="please fail"),
+        ]
+        pages = [page]
+        tenant.client.get_batch_rows.side_effect = lambda batch_id, pages=pages: (
+            pages.pop(0) if pages else []
+        )
+        tenant.client.get_batch_counts.return_value = (2, 2, 0)
+
+    def converse(**kwargs):
+        if "please fail" in str(kwargs):
+            raise ClientError(
+                {"Error": {"Code": "ValidationException", "Message": "bad input"}},
+                "Converse",
+            )
+        return {
+            "output": {"message": {"content": [{"text": "ok"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1},
+            "ResponseMetadata": {"RequestId": "r"},
+        }
+
+    boto = MagicMock()
+    boto.converse.side_effect = converse
+    executor = BatchExecutor(
+        BedrockProvider(BedrockConfig(region="us-east-1"), boto_client=boto),
+        2,
+        1,
+        0,
+        throttle_gate=ThrottleGate(0.01, 0.01),
+        stop_event=threading.Event(),
+        max_row_age_seconds=600,
+    )
+    service, _ = _service(
+        [[TENANT_A, TENANT_B]], lambda d: tenants[d].client, executor, passes=3
+    )
+    handler = _FormattedLines()
+    root = logging.getLogger()
+    root.addHandler(handler)
+    previous_level = root.level
+    root.setLevel(logging.INFO)
+    try:
+        service.run()
+    finally:
+        root.setLevel(previous_level)
+        root.removeHandler(handler)
+
+    records = [json.loads(line) for line in handler.stream.getvalue().splitlines()]
+    pool_records = [r for r in records if r["msg"].startswith(("row_", "llm_"))]
+    assert {r["msg"] for r in pool_records} >= {"row_failed", "row_complete"}
+    for record in pool_records:
+        mcd = record["mcd"]
+        batch_int = (
+            UUID(mcd["batch_id"]).int
+            if "batch_id" in mcd
+            else UUID(mcd["row_id"]).int // 100
+        )
+        assert mcd["database"] == owner[batch_int], record["msg"]
 
 
 def test_alternating_tenants_attribute_each_model_call_to_its_own_tenant(caplog):
@@ -326,7 +428,7 @@ def test_alternating_tenants_attribute_each_model_call_to_its_own_tenant(caplog)
         max_row_age_seconds=600,
     )
     service, _ = _service(
-        [[TENANT_A, TENANT_B]], lambda d: tenants[d].client, executor, passes=1
+        [[TENANT_A, TENANT_B]], lambda d: tenants[d].client, executor, passes=3
     )
 
     service.run()

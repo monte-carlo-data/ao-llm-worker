@@ -123,6 +123,11 @@ class LLMProvider(ABC):
     A provider translates a single request to its backend and back, and
     classifies its native exceptions. Retry, concurrency, abort handling, and
     result mapping are owned by the executor — not the provider.
+
+    Every backend call a provider makes must go through :meth:`_attributed_call`,
+    directly or through :meth:`_complete_with_temperature_fallback`, so each call
+    logs one ``llm_call`` line attributed to its row. A call that bypasses it is
+    invisible to that attribution.
     """
 
     # Request features this provider supports, published in llm_worker_info. The
@@ -190,7 +195,7 @@ class LLMProvider(ABC):
         ``is_rejection``.
         """
         def logged_call(include_temperature: bool) -> T:
-            return self._logged_call(
+            return self._attributed_call(
                 model, resolved_model, include_temperature, call
             )
 
@@ -212,7 +217,7 @@ class LLMProvider(ABC):
         """The backend's id for a call, read from its raw response."""
         return None
 
-    def _logged_call(
+    def _attributed_call(
         self,
         model: str,
         resolved_model: str | None,

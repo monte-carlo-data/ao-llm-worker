@@ -63,7 +63,9 @@ class AnthropicMessagesProvider(LLMProvider):
             log_event="anthropic_temperature_unsupported",
             omit_temperature=omits_temperature(request),
         )
-        return _to_llm_response(response, request)
+        return _to_llm_response(
+            response, request, self._response_request_id(response)
+        )
 
     def _response_request_id(self, raw_response: object) -> str | None:
         return getattr(raw_response, "_request_id", None)
@@ -129,7 +131,9 @@ def _build_kwargs(
     return kwargs
 
 
-def _to_llm_response(response, request: ContractRequest) -> LLMResponse:
+def _to_llm_response(
+    response, request: ContractRequest, request_id: str | None
+) -> LLMResponse:
     texts: list[str] = []
     tool_uses = []
     for block in response.content:
@@ -150,7 +154,7 @@ def _to_llm_response(response, request: ContractRequest) -> LLMResponse:
         output=output,
         input_tokens=usage.input_tokens if usage else 0,
         output_tokens=usage.output_tokens if usage else 0,
-        request_id=getattr(response, "_request_id", None),
+        request_id=request_id,
     )
 
 

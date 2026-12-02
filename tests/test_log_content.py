@@ -13,12 +13,12 @@ from uuid import UUID
 
 import pytest
 from botocore.exceptions import ClientError
-from clickhouse_connect.driver.exceptions import DatabaseError
+from clickhouse_connect.driver.exceptions import DatabaseError, OperationalError
 
 from llm_worker.clickhouse import LLMInput, LLMResult
 from llm_worker.config import BedrockConfig
 from llm_worker.contract import build_request
-from llm_worker.errors import error_fields
+from llm_worker.errors import error_fields, is_fatal, is_transient
 from llm_worker.executor import BatchExecutor
 from llm_worker.logging_setup import JSONFormatter
 from llm_worker import main
@@ -253,3 +253,21 @@ class TestTracebacks:
         assert '"error_type": "RuntimeError"' in logged()
         assert "_raise_chained" in logged()
         assert MARKER not in logged()
+
+
+class TestErrorClassification:
+    @pytest.mark.parametrize(
+        ("exc", "fatal", "transient"),
+        [
+            (DatabaseError("Received ClickHouse exception, code: 516, x"), True, False),
+            (DatabaseError("Received ClickHouse exception, code: 210, x"), False, True),
+            (DatabaseError("Received ClickHouse exception, code: 159, x"), False, True),
+            (OperationalError("connection refused"), False, True),
+            (DatabaseError("Received ClickHouse exception, code: 497, x"), False, False),
+            (DatabaseError("Received ClickHouse exception, code: 62, x"), False, False),
+            (RuntimeError("bug"), False, False),
+        ],
+        ids=["auth", "network", "timeout", "connection", "denied", "syntax", "other"],
+    )
+    def test_classifies(self, exc: Exception, fatal: bool, transient: bool) -> None:
+        assert (is_fatal(exc), is_transient(exc)) == (fatal, transient)

@@ -17,12 +17,15 @@ The worker runs a continuous loop of passes:
 1. **Discover** -- list the tenants from the user's grants.
 2. **Poll** -- for each tenant, query its batches in `pending` status, earliest
    deadline first (see [Batch deadlines](#batch-deadlines)).
-3. **Process** -- tenants take turns, one page of input rows each, until every
-   tenant's pending batches are done or deferred. Each page invokes the
+3. **Process** -- each tenant gets one turn per pass: one page of input rows from
+   its earliest-deadline batch that can make progress. A page invokes the
    configured LLM provider in parallel (`ThreadPoolExecutor`, `MAX_WORKERS`).
+   A busy tenant gets one page per pass however long its backlog, and a new
+   batch or tenant is seen on the next pass.
 4. **Write** -- stream results back to the tenant's database in chunks of 50
    rows, then mark the batch `complete`. A batch with throttled rows stays
    `pending` until a later pass finishes them (see [Throttling](#throttling)).
+   Passes that wrote something follow each other without a wait.
 
 Reads are idempotent: rows already in `llm_results` are skipped, so the worker
 can safely recover from crashes mid-batch. An auth/permission failure from the
@@ -40,11 +43,38 @@ is a **cross-service contract**:
   [Request profiles](#request-profiles)). Every provider lists `output_format`,
   `thinking` and `effort`.
 
-The worker republishes every 10 minutes, checked between batches and between pages
-of a batch. On an older chart without the `capabilities` column, it writes the
+The worker republishes per tenant every 10 minutes, checked at the start of each
+turn and after each page. The same schedule rechecks the optional columns
+(`capabilities`, `max_wait_seconds`), so a column added by a migration is used
+within 10 minutes. On an older chart without the `capabilities` column, it writes the
 cloud and provider only, so the capabilities land once the chart's migration adds
 the column. The write is best-effort — a failure is logged and never blocks batch
 processing.
+
+### Logging
+
+Logs are JSON records. Every record written for a tenant carries `database`.
+
+- **`llm_call`** -- one record per backend call, including retries and
+  fallbacks. Fields: `database`, `batch_id`, `row_id`, `model_id`,
+  `resolved_model` (only when an inference profile ARN was used), `request_id`,
+  `outcome` (`success` or `error`), `error_code` (on error), `temperature_sent`
+  and `duration_ms`.
+- **Content-free.** Logs never contain exception messages, prompts or responses.
+  They carry the error type, the provider's error code and the ClickHouse code.
+  The full error text goes only to `llm_results.error`.
+- **`tenant_error`** -- an error in a tenant's turn. Fields: `database`,
+  `batch_id`, `error_type`, `clickhouse_code` (when there is one), `transient`,
+  `consecutive_failures` and `quarantined`. An error before any batch, such as
+  building the tenant's client or fetching its pending batches, logs just the
+  database.
+- **`tenant_pass_completed`** -- one per pass. Fields: `tenants`, `turns`,
+  `batches_completed`, `turns_deferred`, `tenants_errored` and `duration_ms`.
+  `tenants_changed` logs a change to the tenant set.
+- **`batch_deadline_passed`** -- a batch was closed out (see
+  [Batch deadlines](#batch-deadlines)).
+- **`worker_crashed`** -- an unexpected error. It logs a traceback of types and
+  frames only, then the worker exits non-zero.
 
 ### Request profiles
 
@@ -92,7 +122,7 @@ A throttled call doesn't fail its row. Throttles are Bedrock's
 (overloaded).
 
 - **The row is deferred.** No result is written, so the batch stays `pending`
-  and a later poll fetches the row again. A throttle doesn't use up the row's
+  and a later pass fetches the row again. A throttle doesn't use up the row's
   `RETRY_MAX_ATTEMPTS`.
 - **The model pauses.** Every worker thread stops calling that model for
   `THROTTLE_PAUSE_MIN_SECONDS`, and each new pause doubles, up to
@@ -102,13 +132,14 @@ A throttled call doesn't fail its row. Throttles are Bedrock's
   deferred as `model_paused` without a call, so it doesn't hold a worker thread
   and rows for other models keep running.
 - **The turn ends.** After a page with deferred rows, the worker moves on to the
-  next batch instead of fetching the same rows again. When every batch in a
-  pass deferred rows, it waits `POLL_INTERVAL` before polling again.
+  next batch instead of fetching the same rows again. When a pass writes no
+  results (every row was deferred, or there was nothing to do), it waits
+  `POLL_INTERVAL` before polling again.
 - **Old rows fail.** A throttled row fails with `throttled and older than N
   seconds` once its age plus `THROTTLE_PAUSE_MAX_SECONDS` reaches
   `THROTTLE_MAX_ROW_AGE_SECONDS`. This keeps a batch from staying pending
   indefinitely. A deferred row is tried again on its batch's next turn, one
-  pass over pending batches later, so adding the max pause is a heuristic that
+  pass later, so adding the max pause is a heuristic that
   leaves room for one more pause before the limit, not a bound on when the next
   attempt comes. ClickHouse measures the age from the row's `created_at`, and
   the worker adds the time since it fetched the row. A row is never failed for
@@ -196,9 +227,13 @@ grants: every database with an `llm_batches` table the user can see. It reads
 database `SHOW DATABASES` lists. Discovery runs at the start of every pass, so a
 tenant granted or revoked while the worker runs is picked up on the next pass.
 
-- **Isolation.** An error in one tenant's turn is logged as `tenant_error` and
-  sets that batch aside until its deadline passes and it is closed out. The
-  other tenants carry on. An authentication failure stops the worker.
+- **Isolation.** An error in a tenant's turn ends that tenant's turn and is
+  logged as `tenant_error`. After 3 consecutive failed turns of the same batch,
+  the worker sets it aside until it is past its deadline plus
+  `DEADLINE_GRACE_SECONDS`, then closes it out. Transient errors don't count:
+  connection errors, timeouts, server overload and Keeper errors. A successful
+  turn resets the count. The other tenants carry on. An authentication failure
+  (ClickHouse code 516) stops the worker.
 - **Logs.** Every log record written for a tenant carries its `database`. Each
   pass logs `tenant_pass_completed`, and a change to the tenant set logs
   `tenants_changed`.

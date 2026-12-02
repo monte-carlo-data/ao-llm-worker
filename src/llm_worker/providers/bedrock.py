@@ -148,7 +148,7 @@ class BedrockProvider(LLMProvider):
             ),
             input_tokens=usage.get("inputTokens", 0),
             output_tokens=usage.get("outputTokens", 0),
-            request_id=_request_id(response),
+            request_id=self._response_request_id(response),
         )
 
     def _resolve_profile(self, model: str) -> str:

@@ -5,6 +5,7 @@ from uuid import UUID
 import pytest
 from botocore.exceptions import ClientError
 
+from tests.service_helpers import run_batch_to_end
 from llm_worker.config import BedrockConfig
 from llm_worker.executor import BatchExecutor
 from llm_worker.main import (
@@ -131,7 +132,7 @@ class TestProcessSingleBatch:
         mock_boto.converse.return_value = _text_response("done")
         service = _make_service(ch_client, mock_boto)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         results = _get_results(ch_client, BATCH_1)
         assert len(results) == 2
@@ -161,7 +162,7 @@ class TestProcessSingleBatch:
         mock_boto.converse.side_effect = side_effect
         service = _make_service(ch_client, mock_boto)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         results = _get_results(ch_client, BATCH_1)
         assert len(results) == 2
@@ -184,11 +185,11 @@ class TestProcessSingleBatch:
         mock_boto.converse.return_value = _text_response("done")
         service = _make_service(ch_client, mock_boto)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
         assert mock_boto.converse.call_count == 2
 
         mock_boto.reset_mock()
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
         assert mock_boto.converse.call_count == 0
 
         results = _get_results(ch_client, BATCH_1)
@@ -209,7 +210,7 @@ class TestProcessSingleBatch:
         mock_boto.converse.return_value = _text_response("recovered")
         service = _make_service(ch_client, mock_boto)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         assert mock_boto.converse.call_count == 2
         results = _get_results(ch_client, BATCH_1)
@@ -226,7 +227,7 @@ class TestProcessSingleBatch:
         service = _make_service(ch_client, mock_boto)
         nonexistent = UUID("00000000-0000-0000-0000-ffffffffffff")
 
-        service.process_single_batch(nonexistent)
+        run_batch_to_end(service, nonexistent)
 
         mock_boto.converse.assert_not_called()
         batch_status = _get_batch_status(ch_client, nonexistent)
@@ -244,7 +245,7 @@ class TestProcessSingleBatch:
         mock_boto.converse.return_value = _text_response("done")
         service = _make_service(ch_client, mock_boto)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         assert len(_get_results(ch_client, BATCH_1)) == 1
         assert len(_get_results(ch_client, BATCH_2)) == 0
@@ -263,7 +264,7 @@ class TestProcessSingleBatch:
         mock_boto.converse.return_value = _text_response("done")
         service = _make_service(small_page_client, mock_boto)
 
-        service.process_single_batch(BATCH_1)
+        run_batch_to_end(service, BATCH_1)
 
         results = _get_results(ch_client, BATCH_1)
         assert len(results) == 5
@@ -295,7 +296,7 @@ class TestThrottledBatches:
         service = _make_service(ch_client, mock_boto)
 
         # Throttled: nothing is written and the batch is still pending.
-        assert service.process_single_batch(BATCH_1) == BatchTurn(
+        assert run_batch_to_end(service, BATCH_1) == BatchTurn(
             TurnStatus.DEFERRED, 2
         )
         assert _get_results(ch_client, BATCH_1) == []
@@ -304,7 +305,7 @@ class TestThrottledBatches:
         # The backend recovers: the next turn completes every row.
         throttled = False
         time.sleep(0.05)  # past the short pause
-        assert service.process_single_batch(BATCH_1) == BatchTurn(
+        assert run_batch_to_end(service, BATCH_1) == BatchTurn(
             TurnStatus.COMPLETED, results_written=2
         )
 
@@ -319,7 +320,7 @@ class TestThrottledBatches:
         mock_boto.converse.side_effect = _throttling_error()
         service = _make_service(ch_client, mock_boto, max_row_age_seconds=600)
 
-        assert service.process_single_batch(BATCH_1) == BatchTurn(
+        assert run_batch_to_end(service, BATCH_1) == BatchTurn(
             TurnStatus.COMPLETED, results_written=1
         )
 
