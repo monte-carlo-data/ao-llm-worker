@@ -94,6 +94,47 @@ jobs:
           name: Unit tests
           command: uv run pytest
 
+  clickhouse-test:
+    description: >
+      Run the ClickHouse-backed tests against a real server configured like an
+      install (tests/clickhouse/config.xml): a one-node cluster and the access
+      controls the worker's restricted user runs under.
+    parameters:
+      clickhouse_version:
+        type: string
+    machine:
+      image: ubuntu-2204:current
+    steps:
+      - checkout
+      - run:
+          name: Start ClickHouse << parameters.clickhouse_version >>
+          command: |
+            docker run -d --name clickhouse -p 8123:8123 \
+              -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
+              -e CLICKHOUSE_PASSWORD= \
+              -v "$PWD/tests/clickhouse/config.xml:/etc/clickhouse-server/config.d/worker_test.xml:ro" \
+              clickhouse/clickhouse-server:<< parameters.clickhouse_version >>
+      - run:
+          name: Install uv
+          command: |
+            pip install uv
+            echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$BASH_ENV"
+      - run:
+          name: Install dependencies
+          command: uv sync --frozen --all-extras
+      - run:
+          name: Wait for ClickHouse
+          command: |
+            for _ in $(seq 1 60); do
+              if curl -sf http://127.0.0.1:8123/ping > /dev/null; then exit 0; fi
+              sleep 1
+            done
+            docker logs clickhouse
+            exit 1
+      - run:
+          name: ClickHouse tests
+          command: uv run pytest -m clickhouse
+
   build-and-push:
     parameters:
       cloud:
@@ -148,6 +189,13 @@ workflows:
           filters:
             tags:
               only: /^v.*/
+      - clickhouse-test:
+          matrix:
+            parameters:
+              clickhouse_version: ["26.4.3", "26.8.15.10"]
+          filters:
+            tags:
+              only: /^v.*/
       - publish-dev:
           matrix:
             parameters:
@@ -157,6 +205,7 @@ workflows:
           requires:
             - lint
             - test
+            - clickhouse-test
           filters:
             branches:
               only: dev
@@ -171,6 +220,7 @@ workflows:
           requires:
             - lint
             - test
+            - clickhouse-test
           filters:
             branches:
               only: dev
@@ -183,6 +233,7 @@ workflows:
           requires:
             - lint
             - test
+            - clickhouse-test
           filters:
             tags:
               only: /^v.*/
@@ -199,6 +250,7 @@ workflows:
           requires:
             - lint
             - test
+            - clickhouse-test
           filters:
             tags:
               only: /^v.*/
