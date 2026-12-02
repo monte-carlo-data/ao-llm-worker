@@ -278,6 +278,14 @@ docker compose up -d
 uv run pytest -m clickhouse
 ```
 
+The integration tests build their tables from the chart's schema, copied into
+`tests/chart_schema/`, and run each test on that schema and on one with
+`llm_batches.max_wait_seconds`. They need a server configured like
+`tests/clickhouse/config.xml`, which `docker compose` mounts: a one-node cluster
+behind the `{cluster}` macro and the access controls a real install uses.
+`tests/test_restricted_user.py` runs the worker as a user holding only the
+chart's worker grants. CI runs them on ClickHouse 26.4.3 and 26.8.15.10.
+
 ## Verification
 
 ```bash
