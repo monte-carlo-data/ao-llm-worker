@@ -60,6 +60,12 @@ class LLMResult:
     error: str
 
 
+# Ports that only take TLS. The client library infers TLS from them too, but its
+# documented contract is that an explicit ``secure`` overrides the port, so the
+# worker says so itself.
+_TLS_PORTS = frozenset({443, 8443})
+
+
 class ClickHouseClient:
     """One connection to ClickHouse, bound to a tenant database.
 
@@ -92,7 +98,7 @@ class ClickHouseClient:
                 port=config.port,
                 username=config.user,
                 password=config.password,
-                secure=bool(config.ca_cert),
+                secure=bool(config.ca_cert) or config.port in _TLS_PORTS,
                 verify=config.ca_cert or True,
                 **bound,
             )
