@@ -232,18 +232,15 @@ def _sdk_status_error(client, status):
 
 class TestRequestId:
     def test_from_a_response(self, backend, mocker):
-        client = mocker.Mock()
         message = _response([_text_block("done")])
         message._request_id = "req_011"
-        client.messages.create.return_value = message
 
-        assert backend.make(client).complete(_req(backend)).request_id == "req_011"
+        assert backend.make(mocker.Mock()).response_request_id(message) == "req_011"
 
     def test_none_when_the_response_has_none(self, backend, mocker):
-        client = mocker.Mock()
-        client.messages.create.return_value = _response([_text_block("done")])
+        message = _response([_text_block("done")])
 
-        assert backend.make(client).complete(_req(backend)).request_id is None
+        assert backend.make(mocker.Mock()).response_request_id(message) is None
 
     def test_from_a_status_error(self, backend, mocker):
         request = httpx.Request("POST", "https://anthropic.example.com")

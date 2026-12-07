@@ -15,6 +15,15 @@ ADD_WAIT_COLUMN = (
 )
 
 
+# The schemas the ClickHouse tests run on, by name: whether each has the column.
+SCHEMAS = {
+    # The chart's schema as vendored, without llm_batches.max_wait_seconds.
+    "chart": False,
+    # A newer schema with the column.
+    "with_wait": True,
+}
+
+
 def schema_statements(database: str, *, with_wait_column: bool) -> list[str]:
     """The statements that build the worker's tables in ``database``."""
     statements = [

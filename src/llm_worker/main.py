@@ -6,7 +6,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from enum import Enum
 from types import FrameType
@@ -21,7 +21,7 @@ from tenacity import (
 )
 
 from llm_worker.clickhouse import ClickHouseClient, LLMResult, PendingBatch
-from llm_worker.config import DEFAULT_DEADLINE_GRACE_SECONDS, load_config
+from llm_worker.config import DEFAULT_DEADLINE_GRACE_SECONDS, ServiceConfig, load_config
 from llm_worker.errors import error_fields, is_fatal, is_transient
 from llm_worker.executor import BatchExecutor, Deferred, RowOutcome
 from llm_worker.providers import create_provider, load_provider_config
@@ -92,7 +92,7 @@ class TenantTurn:
     wrote: bool = False
     # A batch was completed or closed out.
     completed: bool = False
-    # A page deferred rows: a paused or throttled model, or the worker stopping.
+    # A page deferred rows for a paused or throttled model.
     deferred: bool = False
     # A batch's turn raised.
     errored: bool = False
@@ -134,23 +134,26 @@ class TenantWorker:
         self._started_batches: dict[UUID, float] = {}
         # consecutive failed turns not counting transient errors,
         self._failures: dict[UUID, tuple[int, float]] = {}
-        # and batches set aside after repeated failures. A set-aside batch is
-        # skipped until it is due to be closed out.
+        # batches set aside after repeated failures, skipped until they are due
+        # to be closed out,
         self._quarantined: dict[UUID, float] = {}
+        # and the models of each batch's last page, to skip a batch whose
+        # models are all paused without fetching its rows again.
+        self._batch_models: dict[UUID, tuple[frozenset[str], float]] = {}
 
     @property
     def _should_stop(self) -> bool:
         return self._stop_event.is_set()
 
     def take_tenant_turn(self) -> TenantTurn:
-        """Give this tenant one turn: a page of its earliest-deadline batch that
-        can make progress.
+        """Give this tenant one turn: close out every batch past its deadline
+        and grace, then take a page of its most urgent batch that can make
+        progress.
 
         The pending batches are fetched fresh, so their deadlines are current. A
-        batch whose page deferred every row, such as one on a paused model, is
-        passed over for the next. A batch past its deadline and grace is closed
-        out instead. An error ends the turn and counts against its batch;
-        after QUARANTINE_AFTER_FAILURES consecutive failures that aren't
+        batch whose models are all paused, or whose page deferred every row, is
+        passed over for the next. An error ends the turn and counts against its
+        batch; after QUARANTINE_AFTER_FAILURES consecutive failures that aren't
         transient, the batch is set aside until it is due to be closed out.
 
         Raises:
@@ -159,11 +162,15 @@ class TenantWorker:
         """
         self._maybe_publish_worker_info()
         self._forget_old_batch_state()
-        deferred = False
+        wrote = completed = deferred = False
         for batch in self._ch.get_pending_batches():
             if self._should_stop:
                 break
             if self._set_aside(batch):
+                continue
+            closing_out = self._due_for_close_out(batch)
+            if not closing_out and self._models_paused(batch.batch_id):
+                deferred = True
                 continue
             try:
                 turn = self.take_turn(batch)
@@ -171,23 +178,44 @@ class TenantWorker:
                 if is_fatal(exc):
                     raise
                 self._record_failure(batch.batch_id, exc)
-                return TenantTurn(deferred=deferred, errored=True)
+                return TenantTurn(
+                    wrote=wrote, completed=completed, deferred=deferred, errored=True
+                )
             self._failures.pop(batch.batch_id, None)
+            wrote = wrote or turn.wrote
+            completed = completed or turn.status is TurnStatus.COMPLETED
+            # A close-out makes no model call, so it doesn't use up the turn.
+            if closing_out:
+                continue
             if turn.status is TurnStatus.DEFERRED and not turn.wrote:
                 deferred = True
                 continue
-            completed = turn.status is TurnStatus.COMPLETED
             return TenantTurn(
-                wrote=turn.wrote,
+                wrote=wrote,
                 completed=completed,
                 deferred=deferred or turn.status is TurnStatus.DEFERRED,
             )
-        return TenantTurn(deferred=deferred)
+        return TenantTurn(wrote=wrote, completed=completed, deferred=deferred)
+
+    def _due_for_close_out(self, batch: PendingBatch) -> bool:
+        return batch.seconds_past_deadline > self._deadline_grace_seconds
+
+    def _models_paused(self, batch_id: UUID) -> bool:
+        entry = self._batch_models.get(batch_id)
+        if entry is None:
+            return False
+        models = entry[0]
+        if not all(self._executor.model_paused(model) for model in models):
+            return False
+        logger.debug(
+            "batch_skipped_model_paused",
+            extra={"batch_id": str(batch_id), "models": sorted(models)},
+        )
+        return True
 
     def _set_aside(self, batch: PendingBatch) -> bool:
-        return (
-            batch.batch_id in self._quarantined
-            and batch.seconds_past_deadline <= self._deadline_grace_seconds
+        return batch.batch_id in self._quarantined and not self._due_for_close_out(
+            batch
         )
 
     def _record_failure(self, batch_id: UUID, exc: Exception) -> None:
@@ -218,17 +246,17 @@ class TenantWorker:
         for state in (self._started_batches, self._quarantined):
             for batch_id in [b for b, at in state.items() if at < cutoff]:
                 del state[batch_id]
-        for batch_id in [b for b, (_, at) in self._failures.items() if at < cutoff]:
-            del self._failures[batch_id]
+        for timed in (self._failures, self._batch_models):
+            for batch_id in [b for b, (_, at) in timed.items() if at < cutoff]:
+                del timed[batch_id]
 
     def _maybe_publish_worker_info(self) -> None:
-        """Publish the worker info to this tenant when the tenant is first served,
-        then every WORKER_INFO_REPUBLISH_SECONDS.
+        """Publish the worker info to this tenant when it is first served, then
+        every WORKER_INFO_REPUBLISH_SECONDS. Called at the start of the tenant's
+        turn and after each page.
 
-        Called at the start of each pass and between pages of a batch, so a long
-        backlog can't delay it. Best-effort: a failure is logged, retried after
-        WORKER_INFO_RETRY_SECONDS, and never stops batch processing. A stopping
-        worker doesn't publish.
+        Best-effort: a failure is logged, retried after WORKER_INFO_RETRY_SECONDS,
+        and never stops batch processing. A stopping worker doesn't publish.
         """
         # After a rollback, the replacement worker's startup row must stay the
         # newest, so a worker finishing its page during shutdown doesn't write.
@@ -249,7 +277,7 @@ class TenantWorker:
     def take_turn(self, batch: PendingBatch) -> BatchTurn:
         """Close out a batch past its deadline and grace; otherwise process one
         page of it."""
-        if batch.seconds_past_deadline > self._deadline_grace_seconds:
+        if self._due_for_close_out(batch):
             return self.close_out_batch(batch)
         return self.process_batch_page(batch.batch_id)
 
@@ -274,10 +302,10 @@ class TenantWorker:
     def process_batch_page(self, batch_id: UUID) -> BatchTurn:
         """Process one page of a batch's rows without a result.
 
-        Returns PAGE_WRITTEN when the page's results are written and the batch
-        may have more rows, DEFERRED when some rows were left without a result,
-        INTERRUPTED when the worker is stopping, and COMPLETED when the batch
-        had no rows left and is now marked complete.
+        Returns COMPLETED when the batch has no rows left without a result and
+        is now marked complete, PAGE_WRITTEN when the page's results are written
+        and the batch has more rows, DEFERRED when some rows were left without a
+        result, and INTERRUPTED when the worker is stopping.
         """
         # A stopping worker doesn't start another page. The batch keeps its
         # remaining rows and stays pending for the next worker.
@@ -291,6 +319,10 @@ class TenantWorker:
         if batch_id not in self._started_batches:
             logger.info("batch_started", extra={"batch_id": str(batch_id)})
             self._started_batches[batch_id] = time.monotonic()
+        self._batch_models[batch_id] = (
+            frozenset(row.model_id for row in rows),
+            time.monotonic(),
+        )
 
         logger.info(
             "batch_page_fetched",
@@ -301,6 +333,12 @@ class TenantWorker:
         )
         self._maybe_publish_worker_info()
         if not deferred_rows:
+            # A short page was the batch's last, so complete it now rather than on
+            # the tenant's next turn, a whole pass later.
+            if len(rows) < self._ch.batch_page_size:
+                return replace(
+                    self._complete_batch(batch_id), results_written=results_written
+                )
             return BatchTurn(TurnStatus.PAGE_WRITTEN, 0, results_written)
 
         # Deferred rows have no result, so the next page would fetch them again
@@ -327,6 +365,7 @@ class TenantWorker:
             batch_id
         )
         self._quarantined.pop(batch_id, None)
+        self._batch_models.pop(batch_id, None)
         if self._started_batches.pop(batch_id, None) is not None:
             logger.info(
                 "batch_completed",
@@ -371,7 +410,11 @@ class TenantWorker:
         self, results: Iterable[RowOutcome]
     ) -> tuple[int, int]:
         """Write results in chunks. Returns how many results were written and
-        how many rows were deferred."""
+        how many rows were deferred.
+
+        Once the worker is stopping, each result is written as it arrives, so a
+        kill while slow calls drain loses only those calls.
+        """
         pending: list[LLMResult] = []
         written = 0
         deferred = 0
@@ -381,7 +424,7 @@ class TenantWorker:
                 deferred += 1
                 continue
             pending.append(result)
-            if len(pending) >= RESULT_WRITE_BATCH_SIZE:
+            if len(pending) >= RESULT_WRITE_BATCH_SIZE or self._should_stop:
                 self._write_results_with_retry(pending)
                 written += len(pending)
                 pending = []
@@ -444,18 +487,17 @@ class TenantWorker:
                     batch_id, status, total_rows, completed_rows, failed_rows
                 )
 
-    def stop(self) -> None:
-        self._stop_event.set()
-
 
 class LLMWorkerService:
     """Serves every tenant the worker discovers, taking turns between them.
 
-    Each pass rediscovers the tenants and gives each tenant one turn: a page of
-    its earliest-deadline batch that can make progress. A busy tenant therefore
-    gets one page per pass however long its backlog, and a new batch or tenant
-    is seen on the next pass. An error in a tenant's turn ends that turn and the
-    others carry on. An authentication failure ends the worker.
+    Each pass rediscovers the tenants and gives each tenant one turn (see
+    ``TenantWorker.take_tenant_turn``). A busy tenant therefore gets one page
+    that makes progress per pass however long its backlog, and a new batch or
+    tenant is seen on the next pass. Tenants take their turns one at a time, so
+    deadline order holds within a tenant, not across tenants. An error in a
+    tenant's turn ends that turn and the others carry on. An authentication
+    failure ends the worker.
     """
 
     def __init__(
@@ -578,17 +620,30 @@ def run() -> None:
         sys.exit(1)
 
 
+def tenant_client_factory(config: ServiceConfig) -> Callable[[str], ClickHouseClient]:
+    """Build a tenant's client: bound to its database, with the configured
+    limits. Every query uses unqualified table names, so the binding is what
+    keeps each tenant's reads and writes in its own database."""
+
+    def connect(database: str) -> ClickHouseClient:
+        return ClickHouseClient(
+            config.clickhouse,
+            database,
+            pending_batch_limit=config.pending_batch_limit,
+            batch_page_size=config.batch_page_size,
+            deadline_grace_seconds=config.deadline_grace_seconds,
+        )
+
+    return connect
+
+
 def _run() -> None:
     config = load_config()
     provider_config = load_provider_config(os.environ.get("LLM_PROVIDER", "bedrock"))
     tenants = TenantRegistry(
         ClickHouseClient(config.clickhouse),
-        lambda database: ClickHouseClient(
-            config.clickhouse,
-            database,
-            pending_batch_limit=config.pending_batch_limit,
-            batch_page_size=config.batch_page_size,
-        ),
+        tenant_client_factory(config),
+        pinned=config.database,
     )
     provider = create_provider(provider_config, max_concurrency=config.max_workers)
     # One stop signal for the whole worker: the service sets it on SIGTERM/SIGINT.

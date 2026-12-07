@@ -22,6 +22,15 @@ def test_every_vendored_file_matches_the_manifest():
         assert hashlib.sha256(path.read_bytes()).hexdigest() == manifest[path.name], path.name
 
 
+def test_every_worker_table_file_in_the_manifest_is_vendored():
+    # A re-pin that copies the manifest but misses a file would otherwise leave
+    # the tests running against an older schema without failing.
+    vendored = {path.name for path in SCHEMA_FILES}
+    worker_files = {name for name in _manifest() if "llm_" in name}
+
+    assert worker_files <= vendored, sorted(worker_files - vendored)
+
+
 def test_the_worker_tables_are_vendored():
     names = {path.name for path in SCHEMA_FILES}
 

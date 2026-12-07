@@ -26,6 +26,16 @@ class OneTenantService(LLMWorkerService):
     """
 
     def __init__(self, ch: ClickHouseClient, *args, **kwargs):
+        # A mock client's page size defaults to the worker's, so a page shorter
+        # than that is the batch's last.
+        if isinstance(ch, MagicMock) and not isinstance(ch.batch_page_size, int):
+            ch.batch_page_size = 100
+        # A mock executor's models are never paused unless a test says so.
+        executor = args[0] if args else kwargs.get("executor")
+        if isinstance(executor, MagicMock) and not isinstance(
+            executor.model_paused.return_value, bool
+        ):
+            executor.model_paused.return_value = False
         super().__init__(one_tenant_registry(ch), *args, **kwargs)
 
     @property

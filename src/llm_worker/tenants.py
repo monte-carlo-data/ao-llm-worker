@@ -2,7 +2,8 @@
 
 A tenant is a database holding ``llm_batches`` that the worker's ClickHouse user
 can see, so enrolling a tenant is a grant, not a configuration change. A
-customer-hosted install has one; a shared service has one per tenant.
+customer-hosted install has one; a shared service has one per tenant. A pinned
+database limits the tenants to that one.
 """
 
 import logging
@@ -22,8 +23,8 @@ def discover_tenants(client: ClickHouseClient) -> list[str]:
     """The databases holding ``llm_batches`` that ``client``'s user can see.
 
     Reads ``system.tables``, which lists only databases the user has grants on.
-    A server that requires a grant to read system tables denies that, and the
-    fallback checks each database ``SHOW DATABASES`` lists.
+    If that read is denied (497), falls back to checking each database
+    ``SHOW DATABASES`` lists.
     """
     try:
         databases = client.databases_with_table(TENANT_TABLE)
@@ -55,16 +56,23 @@ class TenantRegistry:
     """The current tenant set, with a ClickHouse client for each tenant.
 
     A tenant's client is built on first use, so a tenant whose connection fails
-    affects only its own turn. Dropping a tenant closes its client.
+    affects only its own turn. Dropping a tenant closes its client. With a
+    ``pinned`` database, the tenant set is that database when discovery finds
+    it, and empty otherwise: a pinned database never widens what the worker
+    serves.
     """
 
     def __init__(
         self,
         discovery_client: ClickHouseClient,
         connect: Callable[[str], ClickHouseClient],
+        *,
+        pinned: str | None = None,
     ):
         self._discovery_client = discovery_client
         self._connect = connect
+        self._pinned = pinned
+        self._warned_pinned_missing = False
         self._databases: list[str] = []
         self._clients: dict[str, ClickHouseClient] = {}
         self._discovered = False
@@ -84,8 +92,22 @@ class TenantRegistry:
                 raise
             logger.error("tenant_discovery_failed", extra=error_fields(exc))
             return False
+        if self._pinned is not None:
+            databases = self._only_pinned(databases)
         self.update(databases)
         return True
+
+    def _only_pinned(self, databases: list[str]) -> list[str]:
+        if self._pinned in databases:
+            self._warned_pinned_missing = False
+            return [self._pinned]
+        # Warn once each time the database goes missing, not on every pass.
+        if not self._warned_pinned_missing:
+            self._warned_pinned_missing = True
+            logger.warning(
+                "pinned_database_not_found", extra={"database": self._pinned}
+            )
+        return []
 
     def update(self, databases: Iterable[str]) -> None:
         new = sorted(set(databases))
