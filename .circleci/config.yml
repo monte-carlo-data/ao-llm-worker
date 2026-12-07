@@ -110,6 +110,18 @@ jobs:
       UV_PYTHON: "3.14"
     steps:
       - checkout
+      # Pulled on its own, with retries, so a Docker Hub rate limit or network
+      # blip doesn't fail the job, and a failed pull shows its own error. The pull
+      # is anonymous: this job runs on pull requests, so it gets no credentials.
+      - run:
+          name: Pull ClickHouse << parameters.clickhouse_version >>
+          command: |
+            for attempt in 1 2 3 4 5; do
+              docker pull clickhouse/clickhouse-server:<< parameters.clickhouse_version >> && exit 0
+              echo "Pull attempt $attempt failed; retrying in $((attempt * 15)) s"
+              sleep $((attempt * 15))
+            done
+            exit 1
       - run:
           name: Start ClickHouse << parameters.clickhouse_version >>
           command: |

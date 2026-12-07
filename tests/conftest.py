@@ -3,18 +3,12 @@ import os
 import pytest
 
 from llm_worker.clickhouse import ClickHouseClient
-from tests.schema_helpers import schema_statements
+from tests.schema_helpers import SCHEMAS, schema_statements
 
 CH_HOST = os.getenv("CLICKHOUSE_HOST", "127.0.0.1")
 CH_HTTP_PORT = int(os.getenv("CLICKHOUSE_HTTP_PORT", "8123"))
 CH_USER = os.getenv("CLICKHOUSE_USER", "default")
 CH_PASSWORD = os.getenv("CLICKHOUSE_PASSWORD", "")
-SCHEMAS = {
-    # The chart's schema as vendored, without llm_batches.max_wait_seconds.
-    "chart": False,
-    # A newer schema with the column.
-    "with_wait": True,
-}
 
 
 @pytest.fixture(scope="session", params=list(SCHEMAS), ids=list(SCHEMAS))

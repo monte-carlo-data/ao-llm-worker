@@ -103,9 +103,6 @@ class LLMResponse:
     output: dict
     input_tokens: int
     output_tokens: int
-    # The backend's id for the call, for matching a log line to its billing and
-    # support records. None when the backend doesn't return one.
-    request_id: str | None = None
 
 
 class ErrorDisposition(Enum):
@@ -213,8 +210,8 @@ class LLMProvider(ABC):
             self._omit_temperature.add(model)
             return logged_call(False)
 
-    def _response_request_id(self, raw_response: object) -> str | None:
-        """The backend's id for a call, read from its raw response."""
+    def response_request_id(self, raw_response: object) -> str | None:
+        """The backend's id for a successful call, read from its raw response."""
         return None
 
     def _attributed_call(
@@ -224,9 +221,13 @@ class LLMProvider(ABC):
         include_temperature: bool,
         call: Callable[[bool], T],
     ) -> T:
-        """Make one backend call and log it as ``llm_call``: the model, the
-        backend's request id, and the outcome, attributed to the current row.
-        Never the request or response content."""
+        """Make one backend call and log it as one ``llm_call`` line: the model,
+        the backend's request id, and the outcome, attributed to the current row.
+        Never the request or response content.
+
+        The SDK's own retries happen inside the call, so the line carries the
+        last attempt's request id, and its duration spans every attempt.
+        """
         started = time.monotonic()
         try:
             raw_response = call(include_temperature)
@@ -247,7 +248,7 @@ class LLMProvider(ABC):
             include_temperature,
             started,
             outcome="success",
-            request_id=self._response_request_id(raw_response),
+            request_id=self.response_request_id(raw_response),
         )
         return raw_response
 

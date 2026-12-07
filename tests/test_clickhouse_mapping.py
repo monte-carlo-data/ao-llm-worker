@@ -70,25 +70,81 @@ def test_connects_without_a_database_for_discovery(mocker):
 
 
 @pytest.mark.parametrize(
-    "port, ca_cert, secure, verify",
+    "port, with_ca, secure",
     [
-        (8443, "", True, True),
-        (443, "", True, True),
-        (8443, "/ca.pem", True, "/ca.pem"),
-        (9440, "/ca.pem", True, "/ca.pem"),
-        (8123, "", False, True),
+        (8443, False, True),
+        (443, False, True),
+        (8443, True, True),
+        (9440, True, True),
+        (8123, False, False),
     ],
 )
-def test_uses_tls_on_the_tls_ports_or_with_a_ca(mocker, port, ca_cert, secure, verify):
+def test_uses_tls_on_the_tls_ports_or_with_a_ca(
+    mocker, tmp_path, port, with_ca, secure
+):
     get_client = mocker.patch("llm_worker.clickhouse.clickhouse_connect.get_client")
+    ca_cert = ""
+    if with_ca:
+        ca_cert = str(tmp_path / "ca.pem")
+        (tmp_path / "ca.pem").write_text(_PEM)
     config = ClickHouseConfig(
         host="ch", port=port, user="llm_worker", password="pw", ca_cert=ca_cert
     )
 
     ClickHouseClient(config)
 
-    assert get_client.call_args.kwargs["secure"] is secure
-    assert get_client.call_args.kwargs["verify"] == verify
+    kwargs = get_client.call_args.kwargs
+    assert kwargs["secure"] is secure
+    # Verification is always on; a CA bundle only changes what it trusts.
+    assert kwargs["verify"] is True
+    assert kwargs["ca_cert"] == (ca_cert or None)
+
+
+def test_an_empty_ca_file_falls_back_to_the_system_trust_store(
+    mocker, tmp_path, caplog
+):
+    get_client = mocker.patch("llm_worker.clickhouse.clickhouse_connect.get_client")
+    (tmp_path / "ca.crt").write_text("")
+    config = ClickHouseConfig(
+        host="ch",
+        port=8443,
+        user="llm_worker",
+        password="pw",
+        ca_cert=str(tmp_path / "ca.crt"),
+    )
+
+    ClickHouseClient(config)
+
+    assert get_client.call_args.kwargs["verify"] is True
+    assert get_client.call_args.kwargs["ca_cert"] is None
+    assert "ch_ca_cert_empty" in [r.getMessage() for r in caplog.records]
+
+
+def test_a_ca_bundle_makes_the_connection_verify_the_server(mocker, tmp_path):
+    """Built with clickhouse-connect itself, not a mock, so its handling of the
+    settings is what's checked. Nothing listens on the port, so the client
+    fails to connect once its connection pool is built."""
+    from clickhouse_connect.driver import httpclient
+
+    pool_manager = mocker.spy(httpclient, "get_pool_manager")
+    (tmp_path / "ca.pem").write_text(_PEM)
+    config = ClickHouseConfig(
+        host="127.0.0.1",
+        port=1,
+        user="llm_worker",
+        password="pw",
+        ca_cert=str(tmp_path / "ca.pem"),
+    )
+
+    with pytest.raises(Exception):
+        ClickHouseClient(config)
+
+    settings = pool_manager.spy_return.connection_pool_kw
+    assert settings["cert_reqs"] == "CERT_REQUIRED"
+    assert settings["ca_certs"] == str(tmp_path / "ca.pem")
+
+
+_PEM = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
 
 
 def test_close_closes_the_connection():

@@ -148,7 +148,6 @@ class BedrockProvider(LLMProvider):
             ),
             input_tokens=usage.get("inputTokens", 0),
             output_tokens=usage.get("outputTokens", 0),
-            request_id=self._response_request_id(response),
         )
 
     def _resolve_profile(self, model: str) -> str:
@@ -195,7 +194,7 @@ class BedrockProvider(LLMProvider):
             return ErrorDisposition.RETRY
         return ErrorDisposition.FAIL_ROW
 
-    def _response_request_id(self, raw_response: object) -> str | None:
+    def response_request_id(self, raw_response: object) -> str | None:
         return _request_id(raw_response) if isinstance(raw_response, dict) else None
 
     def error_request_id(self, exc: BaseException) -> str | None:

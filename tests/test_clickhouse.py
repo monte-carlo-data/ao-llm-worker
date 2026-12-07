@@ -3,6 +3,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from llm_worker.clickhouse import ClickHouseClient, LLMResult
+from tests.schema_helpers import SCHEMAS
 
 pytestmark = [pytest.mark.clickhouse]
 
@@ -11,6 +12,7 @@ CAPABILITIES = ("output_format", "thinking", "effort")
 # Fixed UUIDs for deterministic tests.
 BATCH_1 = UUID("00000000-0000-0000-0000-000000000001")
 BATCH_2 = UUID("00000000-0000-0000-0000-000000000002")
+BATCH_3 = UUID("00000000-0000-0000-0000-000000000003")
 ROW_1 = UUID("00000000-0000-0000-0000-000000000011")
 ROW_2 = UUID("00000000-0000-0000-0000-000000000012")
 
@@ -95,10 +97,15 @@ def _has_wait_column(ch_client) -> bool:
 
 
 @pytest.fixture
-def wait_column(ch_client):
-    """Run only on the schema with llm_batches.max_wait_seconds."""
-    if not _has_wait_column(ch_client):
+def wait_column(request, ch_client):
+    """Run only on the schema with llm_batches.max_wait_seconds.
+
+    Skips on the schema meant to lack the column, and fails on the one meant to
+    have it, so a schema that loses the column can't skip these tests silently.
+    """
+    if not SCHEMAS[request.node.callspec.params["ch_client"]]:
         pytest.skip("needs the max_wait_seconds column")
+    assert _has_wait_column(ch_client), "the schema is missing max_wait_seconds"
 
 
 @pytest.fixture
@@ -132,18 +139,29 @@ class TestGetPendingBatches:
 
 
 class TestPendingBatchDeadlines:
-    def test_earliest_deadline_first_across_waits(self, ch_client, wait_column):
-        short, long, older_long = uuid4(), uuid4(), uuid4()
-        # Deadlines: short in 140 s, long in 750 s, older long in 50 s.
-        _insert_pending_at(ch_client, short, 100, max_wait_seconds=240)
-        _insert_pending_at(ch_client, long, 100, max_wait_seconds=850)
-        _insert_pending_at(ch_client, older_long, 800, max_wait_seconds=850)
+    def test_a_younger_batch_due_sooner_comes_first(self, ch_client, wait_column):
+        # The only case where earliest deadline first differs from oldest first
+        # or batch id order: the younger batch, with the later id, is due sooner.
+        long, short = BATCH_1, BATCH_2
+        _insert_pending_at(ch_client, long, 300, max_wait_seconds=850)  # due in 550 s
+        _insert_pending_at(ch_client, short, 50, max_wait_seconds=240)  # due in 190 s
 
         pending = ch_client.get_pending_batches()
 
-        assert [p.batch_id for p in pending] == [older_long, short, long]
-        assert [p.deadline_recorded for p in pending] == [True, True, True]
+        assert [p.batch_id for p in pending] == [short, long]
+        assert [p.deadline_recorded for p in pending] == [True, True]
         assert not any(p.past_deadline for p in pending)
+
+    def test_close_outs_then_meetable_batches_then_the_grace_window(
+        self, ch_client, wait_column
+    ):
+        # Ids in the reverse of the expected order, so id order can't pass.
+        in_grace, meetable, overdue = BATCH_1, BATCH_2, BATCH_3
+        _insert_pending_at(ch_client, in_grace, 900, max_wait_seconds=850)  # 50 s past
+        _insert_pending_at(ch_client, meetable, 100, max_wait_seconds=850)  # due in 750 s
+        _insert_pending_at(ch_client, overdue, 1100, max_wait_seconds=850)  # 250 s past
+
+        assert _pending_ids(ch_client) == [overdue, meetable, in_grace]
 
     def test_past_deadline_on_clickhouse_clock(self, ch_client, wait_column):
         _insert_pending_at(ch_client, BATCH_1, 300, max_wait_seconds=240)
@@ -162,13 +180,13 @@ class TestPendingBatchDeadlines:
         assert -755 <= pending.seconds_past_deadline <= -745
 
     def test_schema_without_the_column_uses_the_default(self, ch_client, no_wait_column):
-        _insert_pending_at(ch_client, BATCH_1, 900)
+        _insert_pending_at(ch_client, BATCH_1, 900)  # 50 s past, inside the grace
         _insert_pending_at(ch_client, BATCH_2, 100)
 
         pending = ch_client.get_pending_batches()
 
-        assert [p.batch_id for p in pending] == [BATCH_1, BATCH_2]
-        assert pending[0].past_deadline
+        assert [p.batch_id for p in pending] == [BATCH_2, BATCH_1]
+        assert pending[1].past_deadline
         assert not any(p.deadline_recorded for p in pending)
 
     def test_completed_batch_is_excluded(self, ch_client, wait_column):
