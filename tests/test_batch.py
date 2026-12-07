@@ -390,5 +390,6 @@ class TestDeadlineCloseOut:
         assert pending.past_deadline
         turn = service.take_turn(pending)
 
-        assert turn == BatchTurn(TurnStatus.PAGE_WRITTEN, results_written=1)
+        # The row gets a model call, and its one-row page completes the batch.
+        assert turn == BatchTurn(TurnStatus.COMPLETED, results_written=1)
         assert mock_boto.converse.call_count == 1

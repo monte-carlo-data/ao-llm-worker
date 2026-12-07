@@ -15,17 +15,30 @@ adding a tenant is a `GRANT`, not a configuration change (see
 The worker runs a continuous loop of passes:
 
 1. **Discover** -- list the tenants from the user's grants.
-2. **Poll** -- for each tenant, query its batches in `pending` status, earliest
-   deadline first (see [Batch deadlines](#batch-deadlines)).
-3. **Process** -- each tenant gets one turn per pass: one page of input rows from
-   its earliest-deadline batch that can make progress. A page invokes the
+2. **Poll** -- for each tenant, query its batches in `pending` status in the
+   order to work them (see [Batch deadlines](#batch-deadlines)).
+3. **Process** -- each tenant gets one turn per pass. A turn closes out the
+   tenant's batches that are past their deadline, then takes one page of input
+   rows from its most urgent batch that can make progress. A page invokes the
    configured LLM provider in parallel (`ThreadPoolExecutor`, `MAX_WORKERS`).
    A busy tenant gets one page per pass however long its backlog, and a new
    batch or tenant is seen on the next pass.
 4. **Write** -- stream results back to the tenant's database in chunks of 50
-   rows, then mark the batch `complete`. A batch with throttled rows stays
-   `pending` until a later pass finishes them (see [Throttling](#throttling)).
-   Passes that wrote something follow each other without a wait.
+   rows. A batch is marked `complete` in the turn that writes its last page. A
+   batch with throttled rows stays `pending` until a later pass finishes them
+   (see [Throttling](#throttling)). Passes that wrote something follow each
+   other without a wait.
+
+**Deadline order is per tenant.** Tenants take their turns one at a time, and a
+turn ends only when every call in its page has returned. So a batch can wait
+behind other tenants' pages, even pages for batches due later, and one slow call
+holds up every tenant until it returns. The wait across tenants grows with the
+number of busy tenants. A smaller `BATCH_PAGE_SIZE` shortens each turn. A
+single-tenant install isn't affected.
+
+**Run one worker per set of tenants.** The worker doesn't claim batches, so two
+workers serving the same tenant would process the same rows twice and write
+duplicate results. To deploy, stop the old worker before starting the new one.
 
 Reads are idempotent: rows already in `llm_results` are skipped, so the worker
 can safely recover from crashes mid-batch. An auth/permission failure from the
@@ -53,21 +66,32 @@ processing.
 
 ### Logging
 
-Logs are JSON records. Every record written for a tenant carries `database`.
+Logs are JSON records. The worker's own fields sit under `mcd` in each record,
+so a log facet reads `mcd.database`, not `database`. Every record written for a
+tenant carries `database`.
 
-- **`llm_call`** -- one record per backend call, including retries and
-  fallbacks. Fields: `database`, `batch_id`, `row_id`, `model_id`,
-  `resolved_model` (only when an inference profile ARN was used), `request_id`,
-  `outcome` (`success` or `error`), `error_code` (on error), `temperature_sent`
-  and `duration_ms`.
+- **`llm_call`** -- one record per backend call, including the worker's own
+  retries and fallbacks. The SDK's internal retries (botocore's attempts, the
+  Anthropic SDK's retries) happen inside one call, so the record carries the
+  last attempt's `request_id`, and its `duration_ms` spans every attempt.
+  Fields: `database`, `batch_id`, `row_id`, `model_id`, `resolved_model` (only
+  when an inference profile ARN was used), `request_id`, `outcome` (`success` or
+  `error`), `error_code` (on error), `temperature_sent` and `duration_ms`.
 - **Content-free.** Logs never contain exception messages, prompts or responses.
   They carry the error type, the provider's error code and the ClickHouse code.
   The full error text goes only to `llm_results.error`.
 - **`tenant_error`** -- an error in a tenant's turn. Fields: `database`,
   `batch_id`, `error_type`, `clickhouse_code` (when there is one), `transient`,
   `consecutive_failures` and `quarantined`. An error before any batch, such as
-  building the tenant's client or fetching its pending batches, logs just the
-  database.
+  building the tenant's client or fetching its pending batches, logs the
+  database, `error_type` and, when there is one, `clickhouse_code`.
+- **`tenant_discovery`** -- one per pass, with `path` (`system_tables` or
+  `show_databases`) and the number of `tenants` found.
+  `tenant_discovery_failed` logs a failed discovery, and the worker keeps the
+  previous tenant set. `no_tenants_found` warns once while the worker can see
+  no tenant, and `pinned_database_not_found` warns once while the database
+  `CH_DATABASE` names is missing (see [Tenants](#tenants)). These are the only
+  signals when a worker serves nothing.
 - **`tenant_pass_completed`** -- one per pass. Fields: `tenants`, `turns`,
   `batches_completed`, `turns_deferred`, `tenants_errored` and `duration_ms`.
   `tenants_changed` logs a change to the tenant set.
@@ -130,7 +154,8 @@ A throttled call doesn't fail its row. Throttles are Bedrock's
   success resets the next pause to the minimum. Other models aren't paused.
 - **Rows for a paused model are deferred.** A row whose model is paused is
   deferred as `model_paused` without a call, so it doesn't hold a worker thread
-  and rows for other models keep running.
+  and rows for other models keep running. While every model a batch's last page
+  used is paused, the worker skips the batch without fetching its rows again.
 - **The turn ends.** After a page with deferred rows, the worker moves on to the
   next batch instead of fetching the same rows again. When a pass writes no
   results (every row was deferred, or there was nothing to do), it waits
@@ -154,7 +179,7 @@ timeouts and connection errors, are retried up to `RETRY_MAX_ATTEMPTS` and then
 fail the row.
 
 The worker logs `llm_throttle_pause` when a model pauses and `row_deferred` for
-each deferred row. A turn that deferred rows logs `batch_deferred` instead of
+each deferred row, at DEBUG for a row whose model is paused. A turn that deferred rows logs `batch_deferred` instead of
 `batch_completed`, and a turn cut short by shutdown logs `batch_interrupted`.
 These logs carry error codes, never prompt or response content.
 
@@ -165,14 +190,19 @@ the batch's reader waits for its results. The deadline is the row's
 `created_at` plus that wait, or plus 850 seconds when the batch has none or the
 table has no such column. ClickHouse measures both, never the worker's clock.
 
-- **Earliest deadline first.** Each poll fetches pending batches in deadline
-  order, so `PENDING_BATCH_LIMIT` keeps the most urgent ones.
+- **Order.** Each poll fetches pending batches in three groups, and
+  `PENDING_BATCH_LIMIT` keeps the first ones:
+  1. batches more than `DEADLINE_GRACE_SECONDS` past their deadline, which are
+     closed out without a model call;
+  2. batches that can still meet their deadline, earliest deadline first;
+  3. batches inside the grace, whose readers may still be polling.
 - **Close-out.** Once a batch is more than `DEADLINE_GRACE_SECONDS` past its
   deadline, the worker writes the failed result `deadline passed before the row
   was evaluated` for every row without one, and marks the batch `complete`,
   with no model call. The grace leaves room for readers that poll a little past
   the wait they record. Rows that already have a result keep it, and closing
-  out again writes nothing.
+  out again writes nothing. A turn closes out every such batch it fetched
+  before it takes a page.
 
 The worker logs `batch_deadline_passed` with the database, batch id, rows
 closed, the deadline's source (`recorded` or `default`) and how many seconds
@@ -190,10 +220,9 @@ As a rough bound, each in-flight call can take the client timeout (120 seconds
 on Bedrock; `LLM_REQUEST_TIMEOUT_SECONDS` on Vertex and Foundry) on each of the
 SDK's own attempts, plus a few seconds of backoff between attempts: botocore
 makes 5 attempts by default, and the Anthropic SDK retries twice. Size the
-termination grace period with that in mind. If the
-worker is killed before it finishes, results it hasn't written yet (they are
-written in chunks of 50) are lost, and the next worker processes those rows
-again.
+termination grace period with that in mind. Once the worker is stopping, it
+writes each result as its call returns, so a kill while slow calls drain loses
+only those calls. The next worker processes them again.
 
 ## Quick start
 
@@ -219,17 +248,25 @@ All settings come from environment variables.
 | `CH_USER`      | `default`   | ClickHouse user           |
 | `CH_PASSWORD`  | *(empty)*   | ClickHouse password       |
 | `CH_CA_CERT`   | *(empty)*   | CA bundle to verify ClickHouse's certificate |
+| `CH_DATABASE`  | *(empty)*   | The one database to serve; see [Tenants](#tenants) |
 
-The worker uses TLS when `CH_CA_CERT` is set or `CH_PORT` is 443 or 8443. Without
-`CH_CA_CERT`, it verifies the server's certificate against the system trust store.
+The worker uses TLS when `CH_CA_CERT` is set or `CH_PORT` is 443 or 8443. It
+always verifies the server's certificate: against `CH_CA_CERT` when set, and
+against the system trust store otherwise. An empty `CH_CA_CERT` file counts as
+unset.
 
 #### Tenants
 
-The worker doesn't take a database setting. It finds its tenants from the user's
-grants: every database with an `llm_batches` table the user can see. It reads
-`system.tables`, and when the server requires a grant for that, it checks each
-database `SHOW DATABASES` lists. Discovery runs at the start of every pass, so a
-tenant granted or revoked while the worker runs is picked up on the next pass.
+The worker finds its tenants from the user's grants: every database with an
+`llm_batches` table the user can see. It reads `system.tables`, and if that read
+is denied, it checks each database `SHOW DATABASES` lists. Discovery runs at the
+start of every pass, so a tenant granted or revoked while the worker runs is
+picked up on the next pass.
+
+`CH_DATABASE` pins the worker to one database: it serves that database when
+discovery finds it, and nothing otherwise. A pinned database never widens what
+the worker serves. Leave it unset to serve every database the user's grants
+reach.
 
 - **Isolation.** An error in a tenant's turn ends that tenant's turn and is
   logged as `tenant_error`. After 3 consecutive failed turns of the same batch,
@@ -242,13 +279,19 @@ tenant granted or revoked while the worker runs is picked up on the next pass.
   pass logs `tenant_pass_completed`, and a change to the tenant set logs
   `tenants_changed`.
 
-#### Upgrading from `CH_DATABASE`
+#### Upgrading
 
-Earlier versions served the one database named by `CH_DATABASE`. The worker now
-ignores it and logs `ch_database_ignored` at startup when it is set. If the
-worker's user can see more than one database holding `llm_batches`, the worker
-now serves all of them. Restrict the user's grants to the databases it should
-serve before upgrading.
+- **`CH_DATABASE` unset.** Earlier versions served the user's default database.
+  The worker now serves every database holding `llm_batches` that its user can
+  see. Before upgrading, set `CH_DATABASE` or restrict the user's grants to the
+  databases it should serve. With `CH_DATABASE` set, the worker serves the same
+  database as before.
+- **Batches already past their deadline.** On the first pass after the upgrade,
+  pending batches more than `DEADLINE_GRACE_SECONDS` past their deadline are
+  closed out as failed, without a model call. On a schema without
+  `max_wait_seconds`, every batch's deadline is 850 seconds after it was
+  created, so anything pending for more than about 16 minutes is closed out.
+  The same happens when a stopped worker starts again.
 
 ### LLM provider
 
@@ -309,6 +352,9 @@ Model selection is per-request via each input row's `model_id`, not env-configur
 ## Testing
 
 ```bash
+# every provider's dependencies, which the tests import
+uv sync --all-extras
+
 # unit tests (no external deps)
 uv run pytest
 

@@ -2,8 +2,8 @@
 
 An exception's message can echo prompt text, model output, or SQL with row data,
 so logs name an exception by its type and, for a ClickHouse server error, its
-numeric code. The full text is still written to ``llm_results.error`` in the
-tenant's own database.
+numeric code. A row's error text is still written to ``llm_results.error`` in
+the tenant's own database.
 """
 
 import re

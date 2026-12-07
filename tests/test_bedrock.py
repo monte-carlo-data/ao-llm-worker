@@ -548,21 +548,12 @@ class TestClassifyError:
 
 class TestRequestId:
     def test_from_a_response(self, mocker):
-        mock_boto = mocker.Mock()
-        mock_boto.converse.return_value = {
-            **_text_response(),
-            "ResponseMetadata": {"RequestId": "aws-req-1"},
-        }
+        response = {**_text_response(), "ResponseMetadata": {"RequestId": "aws-req-1"}}
 
-        response = _provider(mock_boto).complete(_req())
-
-        assert response.request_id == "aws-req-1"
+        assert _provider(mocker.Mock()).response_request_id(response) == "aws-req-1"
 
     def test_none_when_the_response_has_none(self, mocker):
-        mock_boto = mocker.Mock()
-        mock_boto.converse.return_value = _text_response()
-
-        assert _provider(mock_boto).complete(_req()).request_id is None
+        assert _provider(mocker.Mock()).response_request_id(_text_response()) is None
 
     def test_from_a_client_error(self, mocker):
         error = ClientError(

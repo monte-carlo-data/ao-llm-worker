@@ -145,6 +145,7 @@ def test_every_call_is_attributed_to_its_own_row(
 def test_the_service_passes_its_database() -> None:
     ch = MagicMock()
     ch.database = DATABASE
+    ch.batch_page_size = 100
     ch.get_batch_rows.side_effect = [_inputs()[:1], []]
     ch.get_batch_counts.return_value = (1, 1, 0)
     executor = MagicMock()

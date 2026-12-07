@@ -1,6 +1,7 @@
 """ClickHouse client for llm_inputs and llm_results tables."""
 
 import logging
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -9,7 +10,7 @@ from uuid import UUID, uuid4
 import clickhouse_connect
 from clickhouse_connect.driver.client import Client
 
-from llm_worker.config import ClickHouseConfig
+from llm_worker.config import DEFAULT_DEADLINE_GRACE_SECONDS, ClickHouseConfig
 
 logger = logging.getLogger(__name__)
 
@@ -66,11 +67,25 @@ class LLMResult:
 _TLS_PORTS = frozenset({443, 8443})
 
 
+def _ca_cert(path: str) -> str | None:
+    """The CA bundle to verify the server with, or None for the system trust store.
+
+    An empty file counts as unset: some issuers publish an empty ``ca.crt``, and
+    loading it would fail every connection.
+    """
+    if not path:
+        return None
+    if os.path.getsize(path) == 0:
+        logger.warning("ch_ca_cert_empty")
+        return None
+    return path
+
+
 class ClickHouseClient:
     """One connection to ClickHouse, bound to a tenant database.
 
-    Built with no ``database`` it connects without one, for discovering the
-    databases the worker can serve.
+    Built with no ``database`` it uses the user's default database, for
+    discovering the databases the worker can serve.
     """
 
     def __init__(
@@ -81,9 +96,11 @@ class ClickHouseClient:
         client: Client | None = None,
         pending_batch_limit: int = 100,
         batch_page_size: int = 100,
+        deadline_grace_seconds: int = DEFAULT_DEADLINE_GRACE_SECONDS,
     ):
         self._pending_batch_limit = pending_batch_limit
         self._batch_page_size = batch_page_size
+        self._deadline_grace_seconds = deadline_grace_seconds
         self._warned_no_capabilities_column = False
         # (table, column) -> exists; cleared in write_worker_info.
         self._columns: dict[tuple[str, str], bool] = {}
@@ -99,7 +116,8 @@ class ClickHouseClient:
                 username=config.user,
                 password=config.password,
                 secure=bool(config.ca_cert) or config.port in _TLS_PORTS,
-                verify=config.ca_cert or True,
+                verify=True,
+                ca_cert=_ca_cert(config.ca_cert),
                 **bound,
             )
         else:
@@ -109,6 +127,11 @@ class ClickHouseClient:
     def database(self) -> str | None:
         """The database this client reads and writes."""
         return self._client.database
+
+    @property
+    def batch_page_size(self) -> int:
+        """The most rows ``get_batch_rows`` returns."""
+        return self._batch_page_size
 
     def close(self) -> None:
         self._client.close()
@@ -213,7 +236,13 @@ class ClickHouseClient:
         return self._columns[key]
 
     def get_pending_batches(self) -> list[PendingBatch]:
-        """Pending batches, earliest deadline first."""
+        """Pending batches in the order to work them.
+
+        First the batches more than the grace past their deadline, which are
+        closed out without a model call. Then the batches that can still meet
+        their deadline, earliest deadline first. Last the batches inside the
+        grace, whose readers may still be polling.
+        """
         if self._has_column("llm_batches", "max_wait_seconds"):
             recorded_wait = "anyIf(max_wait_seconds, status = 'pending')"
         else:
@@ -234,11 +263,19 @@ class ClickHouseClient:
             HAVING
                 countIf(status = 'pending') > 0
                 AND countIf(status = 'complete') = 0
-            ORDER BY seconds_past_deadline DESC, batch_id
+            ORDER BY
+                multiIf(
+                    seconds_past_deadline > {grace:Int32}, 0,
+                    seconds_past_deadline <= 0, 1,
+                    2
+                ),
+                seconds_past_deadline DESC,
+                batch_id
             LIMIT {pending_batch_limit:UInt32}
         """,
             parameters={
                 "default_max_wait": DEFAULT_MAX_WAIT_SECONDS,
+                "grace": self._deadline_grace_seconds,
                 "pending_batch_limit": self._pending_batch_limit,
             },
         )

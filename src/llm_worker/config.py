@@ -84,6 +84,9 @@ class ServiceConfig:
     # See BatchExecutor for how the row-age limit applies.
     throttle_max_row_age_seconds: int
     deadline_grace_seconds: int = DEFAULT_DEADLINE_GRACE_SECONDS
+    # The one database to serve, from CH_DATABASE. None serves every database
+    # discovery finds.
+    database: str | None = None
 
 
 def _parse_env_int(name: str, default: str, *, min_val: int = 1) -> int:
@@ -174,10 +177,6 @@ def load_foundry_config() -> FoundryConfig:
 
 def load_config() -> ServiceConfig:
     """Read the service settings from the environment. Called once at startup."""
-    # The worker serves every database its user's grants reach, so a configured
-    # database no longer applies.
-    if "CH_DATABASE" in os.environ:
-        logger.warning("ch_database_ignored")
     # Provider-agnostic: config is a leaf module. The composition root (main.run)
     # resolves the provider config and adapter via the providers registry, keeping
     # the dependency one-directional (providers -> config).
@@ -222,4 +221,5 @@ def load_config() -> ServiceConfig:
         deadline_grace_seconds=_parse_env_int(
             "DEADLINE_GRACE_SECONDS", str(DEFAULT_DEADLINE_GRACE_SECONDS), min_val=0
         ),
+        database=os.environ.get("CH_DATABASE") or None,
     )

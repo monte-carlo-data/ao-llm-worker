@@ -61,7 +61,9 @@ class TestDiscoverTenants:
             discover_tenants(client)
 
 
-def _registry(*discovered: list[str] | Exception) -> tuple[TenantRegistry, dict]:
+def _registry(
+    *discovered: list[str] | Exception, pinned: str | None = None
+) -> tuple[TenantRegistry, dict]:
     discovery = MagicMock()
     discovery.databases_with_table.side_effect = list(discovered)
     built: dict[str, list[MagicMock]] = {}
@@ -71,7 +73,7 @@ def _registry(*discovered: list[str] | Exception) -> tuple[TenantRegistry, dict]
         built.setdefault(database, []).append(client)
         return client
 
-    return TenantRegistry(discovery, connect), built
+    return TenantRegistry(discovery, connect, pinned=pinned), built
 
 
 class TestTenantRegistry:
@@ -156,3 +158,39 @@ class TestTenantRegistry:
 
         for client in clients:
             client.close.assert_called_once_with()
+
+
+class TestPinnedDatabase:
+    def test_serves_only_the_pinned_database(self):
+        registry, _ = _registry(
+            ["otel_traces", "staging", "prod"], pinned="otel_traces"
+        )
+
+        registry.refresh()
+
+        assert registry.databases == ["otel_traces"]
+
+    def test_never_widens_to_other_databases_when_it_is_missing(self, caplog):
+        registry, _ = _registry(["staging", "prod"], pinned="otel_traces")
+
+        assert registry.refresh() is True
+
+        assert registry.databases == []
+        events = [r.getMessage() for r in _events(caplog)]
+        assert events.count("pinned_database_not_found") == 1
+
+    def test_warns_once_each_time_it_goes_missing(self, caplog):
+        registry, _ = _registry([], [], ["otel_traces"], [], pinned="otel_traces")
+
+        for _ in range(4):
+            registry.refresh()
+
+        events = [r.getMessage() for r in _events(caplog)]
+        assert events.count("pinned_database_not_found") == 2
+
+    def test_unpinned_serves_every_discovered_database(self):
+        registry, _ = _registry(["tenant_a", "tenant_b"])
+
+        registry.refresh()
+
+        assert registry.databases == ["tenant_a", "tenant_b"]

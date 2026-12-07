@@ -1,4 +1,5 @@
 import json
+import logging
 import threading
 import time
 from uuid import UUID
@@ -508,6 +509,26 @@ class TestThrottle:
 
         # The throttle on "mc:model-1" started the pause for "model-1".
         assert gate.on_throttle("model-1", call_started_at=gate.now()) is None
+
+    def test_model_paused_reports_the_models_pause(self):
+        gate = ThrottleGate(30.0, 30.0)
+        gate.on_throttle("model-1", call_started_at=gate.now())
+        executor = _executor(FakeProvider(), throttle_gate=gate)
+
+        assert executor.model_paused("model-1")
+        assert executor.model_paused("mc:model-1")
+        assert not executor.model_paused("model-2")
+
+    def test_a_paused_model_logs_its_deferrals_at_debug(self, caplog):
+        caplog.set_level(logging.DEBUG, logger="llm_worker.executor")
+        gate = ThrottleGate(30.0, 30.0)
+        gate.on_throttle("model-1", call_started_at=gate.now())
+
+        _executor(FakeProvider(), throttle_gate=gate).invoke(_make_input())
+
+        (record,) = [r for r in caplog.records if r.getMessage() == "row_deferred"]
+        assert record.levelno == logging.DEBUG
+        assert record.reason == "model_paused"
 
     def test_success_is_reported_to_the_gate(self, mocker):
         gate = mocker.Mock(spec=ThrottleGate)

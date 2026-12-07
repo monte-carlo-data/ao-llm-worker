@@ -106,6 +106,10 @@ class BatchExecutor:
         # backoff. The worker's signal handler sets this same event.
         self._stop_event = stop_event
 
+    def model_paused(self, model_id: str) -> bool:
+        """Whether calls for ``model_id`` are paused after a throttle."""
+        return self._gate.remaining_pause(resolve_model_ref(model_id)) > 0
+
     def _error_fields(self, exc: BaseException | None) -> dict[str, str | int]:
         """Content-free log fields for a provider error: its type and the
         provider's error code."""
@@ -191,7 +195,11 @@ class BatchExecutor:
     def _deferred(
         input_row: LLMInput, reason: DeferralReason, error_code: str = ""
     ) -> Deferred:
-        logger.info(
+        # A paused model defers every row on it each pass, so those deferrals log
+        # at DEBUG. The batch's own batch_deferred line counts them.
+        level = logging.DEBUG if reason is DeferralReason.MODEL_PAUSED else logging.INFO
+        logger.log(
+            level,
             "row_deferred",
             extra={
                 "row_id": str(input_row.row_id),

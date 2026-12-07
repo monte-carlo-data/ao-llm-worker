@@ -23,21 +23,20 @@ def test_load_config_defaults():
     assert config.deadline_grace_seconds == 120
 
 
-def test_ch_database_is_ignored_with_a_warning(monkeypatch, caplog):
+def test_ch_database_pins_the_database(monkeypatch):
     monkeypatch.setenv("CH_DATABASE", "otel_traces")
 
-    load_config()
-
-    warnings = [r for r in caplog.records if r.getMessage() == "ch_database_ignored"]
-    assert len(warnings) == 1
+    assert load_config().database == "otel_traces"
 
 
-def test_no_warning_without_ch_database(monkeypatch, caplog):
-    monkeypatch.delenv("CH_DATABASE", raising=False)
+@pytest.mark.parametrize("value", [None, ""])
+def test_no_pinned_database_without_ch_database(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("CH_DATABASE", raising=False)
+    else:
+        monkeypatch.setenv("CH_DATABASE", value)
 
-    load_config()
-
-    assert "ch_database_ignored" not in [r.getMessage() for r in caplog.records]
+    assert load_config().database is None
 
 
 @pytest.mark.parametrize("grace", ["0", "300"])

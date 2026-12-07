@@ -46,6 +46,9 @@ class _Tenant:
         self.batch_id = batch_id
         self.client = MagicMock(name=database)
         self.client.database = database
+        # One-row pages, each full, so the batch completes on the turn after
+        # its last page.
+        self.client.batch_page_size = 1
         self.client.get_pending_batches.return_value = _pending(batch_id)
         remaining = [[_row(batch_id, n)] for n in range(pages)]
 
@@ -60,6 +63,7 @@ class _Tenant:
 
 def _completing_executor() -> MagicMock:
     executor = MagicMock()
+    executor.model_paused.return_value = False
     executor.process_batch_iter.side_effect = lambda rows, database=None: iter(
         [LLMResult(r.batch_id, r.row_id, "{}", "complete", "") for r in rows]
     )
