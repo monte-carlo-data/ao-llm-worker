@@ -46,15 +46,17 @@ class _Tenant:
         self.batch_id = batch_id
         self.client = MagicMock(name=database)
         self.client.database = database
-        # One-row pages, each full, so the batch completes on the turn after
-        # its last page.
+        # One-row pages. Like the real fetch, each returns the next row too
+        # while one remains, so the batch completes in the turn of its last page.
         self.client.batch_page_size = 1
         self.client.get_pending_batches.return_value = _pending(batch_id)
-        remaining = [[_row(batch_id, n)] for n in range(pages)]
+        remaining = [_row(batch_id, n) for n in range(pages)]
 
         def get_batch_rows(batch_id: UUID) -> list[LLMInput]:
             fetched.append((database, batch_id))
-            return remaining.pop(0) if remaining else []
+            rows = remaining[:2]
+            del remaining[:1]
+            return rows
 
         self.client.get_batch_rows.side_effect = get_batch_rows
         self.client.get_batch_counts.return_value = (pages, pages, 0)
@@ -352,6 +354,7 @@ def test_every_row_and_model_call_record_carries_its_tenants_database():
             _row(tenant.batch_id, 1, prompt="please fail"),
         ]
         pages = [page]
+        tenant.client.batch_page_size = 2
         tenant.client.get_batch_rows.side_effect = lambda batch_id, pages=pages: (
             pages.pop(0) if pages else []
         )

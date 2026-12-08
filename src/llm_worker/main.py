@@ -23,7 +23,7 @@ from tenacity import (
 from llm_worker.clickhouse import ClickHouseClient, LLMResult, PendingBatch
 from llm_worker.config import DEFAULT_DEADLINE_GRACE_SECONDS, ServiceConfig, load_config
 from llm_worker.errors import error_fields, is_fatal, is_transient
-from llm_worker.executor import BatchExecutor, Deferred, RowOutcome
+from llm_worker.executor import BatchExecutor, Deferred, FlushPoint, StreamItem
 from llm_worker.providers import create_provider, load_provider_config
 from llm_worker.logging_setup import configure_logging, database_log_context
 from llm_worker.tenants import TenantRegistry
@@ -90,9 +90,10 @@ class TenantTurn:
 
     # Results were written or a batch was completed.
     wrote: bool = False
-    # A batch was completed or closed out.
-    completed: bool = False
-    # A page deferred rows for a paused or throttled model.
+    # Batches completed or closed out.
+    completed: int = 0
+    # Rows were left for a paused or throttled model: a page deferred them, or
+    # a batch was skipped while its models are paused.
     deferred: bool = False
     # A batch's turn raised.
     errored: bool = False
@@ -123,8 +124,8 @@ class TenantWorker:
         self._ch = ch
         self._executor = executor
         self._poll_interval = poll_interval
-        # Set on SIGTERM/SIGINT or stop(). An Event rather than a bool so the
-        # executor's threads can share it and stop promptly.
+        # Set on SIGTERM/SIGINT or LLMWorkerService.stop(). An Event rather than
+        # a bool so the executor's threads can share it and stop promptly.
         self._stop_event = stop_event
         self._worker_info = worker_info
         self._worker_info_next_at: float | None = None
@@ -137,8 +138,8 @@ class TenantWorker:
         # batches set aside after repeated failures, skipped until they are due
         # to be closed out,
         self._quarantined: dict[UUID, float] = {}
-        # and the models of each batch's last page, to skip a batch whose
-        # models are all paused without fetching its rows again.
+        # and the models of each batch whose last page deferred rows, to skip
+        # it while those models are all paused without fetching its rows again.
         self._batch_models: dict[UUID, tuple[frozenset[str], float]] = {}
 
     @property
@@ -162,7 +163,8 @@ class TenantWorker:
         """
         self._maybe_publish_worker_info()
         self._forget_old_batch_state()
-        wrote = completed = deferred = False
+        wrote = deferred = False
+        completed = 0
         for batch in self._ch.get_pending_batches():
             if self._should_stop:
                 break
@@ -183,7 +185,7 @@ class TenantWorker:
                 )
             self._failures.pop(batch.batch_id, None)
             wrote = wrote or turn.wrote
-            completed = completed or turn.status is TurnStatus.COMPLETED
+            completed += turn.status is TurnStatus.COMPLETED
             # A close-out makes no model call, so it doesn't use up the turn.
             if closing_out:
                 continue
@@ -304,7 +306,7 @@ class TenantWorker:
 
         Returns COMPLETED when the batch has no rows left without a result and
         is now marked complete, PAGE_WRITTEN when the page's results are written
-        and the batch has more rows, DEFERRED when some rows were left without a
+        and the batch may have more rows, DEFERRED when some rows were left without a
         result, and INTERRUPTED when the worker is stopping.
         """
         # A stopping worker doesn't start another page. The batch keeps its
@@ -319,27 +321,33 @@ class TenantWorker:
         if batch_id not in self._started_batches:
             logger.info("batch_started", extra={"batch_id": str(batch_id)})
             self._started_batches[batch_id] = time.monotonic()
-        self._batch_models[batch_id] = (
-            frozenset(row.model_id for row in rows),
-            time.monotonic(),
-        )
 
+        # The fetch reads one row past the page, to tell whether the page is
+        # the batch's last.
+        page = rows[: self._ch.batch_page_size]
+        more_rows = len(rows) > len(page)
         logger.info(
             "batch_page_fetched",
-            extra={"batch_id": str(batch_id), "rows": len(rows)},
+            extra={"batch_id": str(batch_id), "rows": len(page)},
         )
         results_written, deferred_rows = self._write_results_in_chunks(
-            self._executor.process_batch_iter(rows, database=self._ch.database)
+            self._executor.process_batch_iter(page, database=self._ch.database)
         )
         self._maybe_publish_worker_info()
         if not deferred_rows:
-            # A short page was the batch's last, so complete it now rather than on
-            # the tenant's next turn, a whole pass later.
-            if len(rows) < self._ch.batch_page_size:
+            self._batch_models.pop(batch_id, None)
+            # With no row past this page, it was the batch's last, so complete
+            # the batch now rather than on the tenant's next turn, a pass later.
+            if not more_rows:
                 return replace(
                     self._complete_batch(batch_id), results_written=results_written
                 )
             return BatchTurn(TurnStatus.PAGE_WRITTEN, 0, results_written)
+
+        self._batch_models[batch_id] = (
+            frozenset(row.model_id for row in page),
+            time.monotonic(),
+        )
 
         # Deferred rows have no result, so the next page would fetch them again
         # straight away. End the turn and let a later pass retry them. Rows
@@ -407,19 +415,26 @@ class TenantWorker:
         return BatchTurn(TurnStatus.INTERRUPTED, deferred_rows, results_written)
 
     def _write_results_in_chunks(
-        self, results: Iterable[RowOutcome]
+        self, results: Iterable[StreamItem]
     ) -> tuple[int, int]:
         """Write results in chunks. Returns how many results were written and
         how many rows were deferred.
 
-        Once the worker is stopping, each result is written as it arrives, so a
-        kill while slow calls drain loses only those calls.
+        Once the worker is stopping, the results already held are written at
+        the stream's flush point, and each later result as it arrives. So a kill
+        while slow calls drain loses only those calls.
         """
         pending: list[LLMResult] = []
         written = 0
         deferred = 0
 
         for result in results:
+            if isinstance(result, FlushPoint):
+                if pending:
+                    self._write_results_with_retry(pending)
+                    written += len(pending)
+                    pending = []
+                continue
             if isinstance(result, Deferred):
                 deferred += 1
                 continue

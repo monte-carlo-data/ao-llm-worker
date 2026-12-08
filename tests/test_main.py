@@ -10,7 +10,7 @@ from clickhouse_connect.driver.exceptions import ClickHouseError, OperationalErr
 
 from llm_worker.clickhouse import LLMInput, LLMResult, PendingBatch
 from llm_worker.config import BedrockConfig
-from llm_worker.executor import BatchExecutor, Deferred, DeferralReason
+from llm_worker.executor import FLUSH, BatchExecutor, Deferred, DeferralReason
 from tests.service_helpers import OneTenantService, run_batch_to_end
 from llm_worker.main import (
     DEADLINE_PASSED_ERROR,
@@ -18,6 +18,7 @@ from llm_worker.main import (
     WORKER_INFO_REPUBLISH_SECONDS,
     BatchTurn,
     WORKER_INFO_RETRY_SECONDS,
+    TenantTurn,
     TurnStatus,
     WorkerInfo,
     run,
@@ -456,7 +457,8 @@ class TestIdleWait:
         waits = mocker.patch.object(stop_event, "wait", return_value=False)
         ch = MagicMock()
         ch.batch_page_size = 1
-        ch.get_batch_rows.side_effect = [[MagicMock()], [MagicMock()], []]
+        second = MagicMock()
+        ch.get_batch_rows.side_effect = [[MagicMock(), second], [second]]
         ch.get_batch_counts.return_value = (2, 2, 0)
         executor = MagicMock()
         executor.process_batch_iter.side_effect = [
@@ -468,7 +470,7 @@ class TestIdleWait:
         )
 
         def poll():
-            if ch.get_pending_batches.call_count > 3:
+            if ch.get_pending_batches.call_count > 2:
                 service.stop()
                 return []
             return _pending(BATCH_1)
@@ -478,7 +480,7 @@ class TestIdleWait:
         service.run()
 
         # A pass gives the batch one page; passes that wrote follow each other
-        # without a wait: page 1, page 2, then the empty fetch that completes it.
+        # without a wait: page 1, then page 2, which completes it.
         assert ch.write_results.call_count == 2
         ch.write_batch_status.assert_called_once()
         # The only wait is the idle one after the last, empty poll.
@@ -540,7 +542,7 @@ class TestStopBetweenPages:
         ch = MagicMock()
         ch.batch_page_size = 1
         executor = MagicMock()
-        ch.get_batch_rows.side_effect = [[MagicMock()], [MagicMock()], []]
+        ch.get_batch_rows.side_effect = [[MagicMock(), MagicMock()], [MagicMock()]]
         service = _make_service(ch_mock=ch, executor_mock=executor)
         result = LLMResult(BATCH_1, UUID(int=1), '{"output_text":"ok"}', "complete", "")
 
@@ -559,26 +561,49 @@ class TestStopBetweenPages:
 
 
 class TestStopFlushesResults:
-    def test_each_result_is_written_once_the_worker_is_stopping(self):
+    def _service(self, outcomes):
         ch = MagicMock()
         ch.batch_page_size = 3
-        ch.get_batch_rows.return_value = [MagicMock(), MagicMock(), MagicMock()]
+        ch.get_batch_rows.return_value = [MagicMock() for _ in range(4)]
         executor = MagicMock()
         service = _make_service(ch_mock=ch, executor_mock=executor)
-        results = [_complete(1), _complete(2), _complete(3)]
+        executor.process_batch_iter.side_effect = lambda rows, database=None: outcomes(
+            service
+        )
+        return service, ch
 
-        def outcomes(rows, database=None):
+    def test_held_results_are_written_at_the_flush_point(self):
+        results = [_complete(1), _complete(2), _complete(3)]
+        written_at_flush: list = []
+
+        def outcomes(service):
             yield results[0]
-            service.stop()  # SIGTERM while slow calls drain
+            service.stop()  # SIGTERM while a slow call is still in flight
+            yield FLUSH
+            written_at_flush.extend(c.args[0] for c in ch.write_results.call_args_list)
             yield results[1]
             yield results[2]
 
-        executor.process_batch_iter.side_effect = outcomes
+        service, ch = self._service(outcomes)
 
         service.process_batch_page(BATCH_1)
 
+        # The held result is written at the flush point, before the slow call
+        # returns, and each later result as it arrives.
+        assert written_at_flush == [[results[0]]]
         written = [c.args[0] for c in ch.write_results.call_args_list]
-        assert written == [[results[0], results[1]], [results[2]]]
+        assert written == [[results[0]], [results[1]], [results[2]]]
+
+    def test_a_flush_point_with_nothing_held_writes_nothing(self):
+        def outcomes(service):
+            service.stop()
+            yield FLUSH
+
+        service, ch = self._service(outcomes)
+
+        service.process_batch_page(BATCH_1)
+
+        ch.write_results.assert_not_called()
 
 
 class TestBatchPaging:
@@ -588,7 +613,7 @@ class TestBatchPaging:
         executor = MagicMock()
         page1_rows = [MagicMock(), MagicMock()]
         page2_rows = [MagicMock()]
-        ch.get_batch_rows.side_effect = [page1_rows, page2_rows, []]
+        ch.get_batch_rows.side_effect = [page1_rows + page2_rows, page2_rows]
 
         page1_results = [
             LLMResult(BATCH_1, UUID(int=1), '{"output_text":"a"}', "complete", ""),
@@ -606,10 +631,14 @@ class TestBatchPaging:
 
         turn = run_batch_to_end(service, BATCH_1)
 
-        # The second page is short, so it completes the batch without a third fetch.
+        # The second page is the last, so it completes the batch without a third
+        # fetch.
         assert turn.status is TurnStatus.COMPLETED
         assert ch.get_batch_rows.call_count == 2
-        assert executor.process_batch_iter.call_count == 2
+        assert [c.args[0] for c in executor.process_batch_iter.call_args_list] == [
+            page1_rows,
+            page2_rows,
+        ]
         assert ch.write_results.call_count == 2
 
     def test_empty_batch_does_not_call_executor(self):
@@ -651,11 +680,13 @@ def _logged_events(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 class TestProcessBatchPage:
-    def test_each_call_processes_one_full_page_then_completes(self, caplog):
+    def test_each_call_processes_one_page_and_the_last_completes(self, caplog):
         caplog.set_level(logging.INFO, logger="llm_worker.main")
         ch = MagicMock()
         ch.batch_page_size = 1
-        ch.get_batch_rows.side_effect = [[MagicMock()], [MagicMock()], []]
+        first, second = MagicMock(), MagicMock()
+        # The fetch returns the next row too while one remains.
+        ch.get_batch_rows.side_effect = [[first, second], [second]]
         ch.get_batch_counts.return_value = (2, 2, 0)
         executor = MagicMock()
         executor.process_batch_iter.side_effect = [
@@ -664,12 +695,16 @@ class TestProcessBatchPage:
         ]
         service = _make_service(ch_mock=ch, executor_mock=executor)
 
-        turns = [service.process_batch_page(BATCH_1) for _ in range(3)]
+        turns = [service.process_batch_page(BATCH_1) for _ in range(2)]
 
         assert [t.status for t in turns] == [
             TurnStatus.PAGE_WRITTEN,
-            TurnStatus.PAGE_WRITTEN,
             TurnStatus.COMPLETED,
+        ]
+        # The row past the page isn't processed until its own page.
+        assert [c.args[0] for c in executor.process_batch_iter.call_args_list] == [
+            [first],
+            [second],
         ]
         assert ch.write_results.call_count == 2
         ch.write_batch_status.assert_called_once_with(BATCH_1, "complete", 2, 2, 0)
@@ -678,10 +713,39 @@ class TestProcessBatchPage:
         assert "batch_completed" in events
         assert "batch_recovering" not in events
 
+    def test_a_full_last_page_completes_the_batch_in_the_same_turn(self):
+        ch = MagicMock()
+        ch.batch_page_size = 2
+        # Four rows: the first fetch returns the page and one row past it; the
+        # second returns a full page with nothing past it.
+        ch.get_batch_rows.side_effect = [
+            [MagicMock(), MagicMock(), MagicMock()],
+            [MagicMock(), MagicMock()],
+        ]
+        ch.get_batch_counts.return_value = (4, 4, 0)
+        executor = MagicMock()
+        executor.process_batch_iter.side_effect = [
+            iter([_complete(1), _complete(2)]),
+            iter([_complete(3), _complete(4)]),
+        ]
+        service = _make_service(ch_mock=ch, executor_mock=executor)
+
+        turns = [service.process_batch_page(BATCH_1) for _ in range(2)]
+
+        assert turns == [
+            BatchTurn(TurnStatus.PAGE_WRITTEN, results_written=2),
+            BatchTurn(TurnStatus.COMPLETED, results_written=2),
+        ]
+        assert ch.get_batch_rows.call_count == 2
+        ch.write_batch_status.assert_called_once_with(BATCH_1, "complete", 4, 4, 0)
+
     def test_a_short_last_page_completes_the_batch_in_the_same_turn(self):
         ch = MagicMock()
         ch.batch_page_size = 2
-        ch.get_batch_rows.side_effect = [[MagicMock(), MagicMock()], [MagicMock()]]
+        ch.get_batch_rows.side_effect = [
+            [MagicMock(), MagicMock(), MagicMock()],
+            [MagicMock()],
+        ]
         ch.get_batch_counts.return_value = (3, 3, 0)
         executor = MagicMock()
         executor.process_batch_iter.side_effect = [
@@ -851,7 +915,11 @@ class TestBatchStatusWrite:
         page2_results = [
             LLMResult(BATCH_1, UUID(int=3), "", "failed", "err"),
         ]
-        ch.get_batch_rows.side_effect = [[MagicMock(), MagicMock()], [MagicMock()], []]
+        ch.batch_page_size = 2
+        ch.get_batch_rows.side_effect = [
+            [MagicMock(), MagicMock(), MagicMock()],
+            [MagicMock()],
+        ]
         executor.process_batch_iter.side_effect = [
             iter(page1_results),
             iter(page2_results),
@@ -895,6 +963,9 @@ class TestTenantClientFactory:
     def test_run_gives_the_registry_the_factory_and_the_pinned_database(self, mocker):
         config = _service_config(mocker)
         config.database = "otel_traces"
+        config.pending_batch_limit = 7
+        config.batch_page_size = 40
+        config.deadline_grace_seconds = 90
         mocker.patch("llm_worker.main.load_config", return_value=config)
         mocker.patch(
             "llm_worker.main.load_provider_config",
@@ -913,6 +984,13 @@ class TestTenantClientFactory:
         client.reset_mock()
         connect("tenant_x")
         assert client.call_args.args[1] == "tenant_x"
+        # The limits reach each tenant's client, so its pending order uses the
+        # same grace as the close-out check.
+        assert client.call_args.kwargs == {
+            "pending_batch_limit": 7,
+            "batch_page_size": 40,
+            "deadline_grace_seconds": 90,
+        }
 
 
 class TestRunStartup:
@@ -1071,7 +1149,7 @@ class TestWorkerInfoPublishing:
     def test_republishes_between_pages_of_a_long_batch(self, mocker):
         ch = MagicMock()
         ch.batch_page_size = 1
-        ch.get_batch_rows.side_effect = [[MagicMock()], [MagicMock()], []]
+        ch.get_batch_rows.side_effect = [[MagicMock(), MagicMock()], [MagicMock()]]
         ch.get_batch_counts.return_value = (2, 2, 0)
         clock = mocker.patch("llm_worker.main.time.monotonic", return_value=1000.0)
         page_finished_at = iter(
@@ -1277,9 +1355,11 @@ class TestPassMovesPastAPausedBatch:
         pages = {
             BATCH_1: [[paused_row] for _ in range(3)],
             BATCH_2: [
-                [LLMInput(BATCH_2, UUID(int=2), "other-model", "b", "{}", "")],
+                [
+                    LLMInput(BATCH_2, UUID(int=2), "other-model", "b", "{}", ""),
+                    LLMInput(BATCH_2, UUID(int=3), "other-model", "c", "{}", ""),
+                ],
                 [LLMInput(BATCH_2, UUID(int=3), "other-model", "c", "{}", "")],
-                [],
             ],
         }
         fetched: list[UUID] = []
@@ -1297,7 +1377,7 @@ class TestPassMovesPastAPausedBatch:
         )
 
         def poll():
-            if ch.get_pending_batches.call_count > 3:
+            if ch.get_pending_batches.call_count > 2:
                 service.stop()
                 return []
             return _pending(BATCH_1, BATCH_2)
@@ -1308,12 +1388,99 @@ class TestPassMovesPastAPausedBatch:
 
         # The paused batch's page defers once. Later passes skip it without
         # fetching its rows while its model stays paused, and the turn goes to
-        # the second batch: its two pages, then its completion.
-        assert fetched == [BATCH_1, BATCH_2, BATCH_2, BATCH_2]
+        # the second batch: its two pages, the second of which completes it.
+        assert fetched == [BATCH_1, BATCH_2, BATCH_2]
         provider.complete.assert_called()
         written = [r.row_id for c in ch.write_results.call_args_list for r in c.args[0]]
         assert written == [UUID(int=2), UUID(int=3)]
         ch.write_batch_status.assert_called_once_with(BATCH_2, "complete", 2, 2, 0)
+
+
+class TestPausedBatchSkip:
+    """A batch is skipped without a fetch only while every model its last
+    deferring page used is paused, and never when it is due to be closed out."""
+
+    @staticmethod
+    def _worker(
+        pages, paused: set[str], seconds_past: dict[str, int], page_size: int = 1
+    ):
+        ch = MagicMock()
+        ch.batch_page_size = page_size
+        ch.get_pending_batches.side_effect = lambda: [
+            PendingBatch(BATCH_1, seconds_past["value"], True)
+        ]
+        ch.get_batch_rows.side_effect = lambda _batch_id: pages.pop(0)
+        ch.get_batch_counts.return_value = (3, 0, 0)
+        ch.fail_remaining_rows.return_value = 1
+        executor = MagicMock()
+
+        def outcomes(rows, database=None):
+            # A row on a paused model defers; any other completes.
+            return iter(
+                Deferred(BATCH_1, row.row_id, row.model_id, DeferralReason.MODEL_PAUSED)
+                if row.model_id in paused
+                else _complete(row.row_id.int)
+                for row in rows
+            )
+
+        executor.process_batch_iter.side_effect = outcomes
+        service = _make_service(ch_mock=ch, executor_mock=executor)
+        executor.model_paused.side_effect = lambda model: model in paused
+        return service.tenant, ch
+
+    @staticmethod
+    def _row(n: int, model: str) -> LLMInput:
+        return LLMInput(BATCH_1, UUID(int=n), model, "p", "{}", "")
+
+    def test_a_page_on_a_paused_and_an_unpaused_model_is_fetched_again(self):
+        a, b = self._row(1, "model-a"), self._row(2, "model-b")
+        paused = {"model-a"}
+        worker, ch = self._worker(
+            [[a, b], [a, b]], paused, {"value": -100}, page_size=2
+        )
+
+        worker.take_tenant_turn()  # a defers, b completes
+        worker.take_tenant_turn()
+
+        assert ch.get_batch_rows.call_count == 2
+
+    def test_a_skip_uses_the_models_of_the_last_deferring_page(self):
+        a, b = self._row(1, "model-a"), self._row(2, "model-b")
+        paused = {"model-a"}
+        worker, ch = self._worker([[a], [b], [b]], paused, {"value": -100})
+
+        worker.take_tenant_turn()  # the page on model-a defers
+        paused.clear()
+        paused.add("model-b")
+        worker.take_tenant_turn()  # the page on model-b defers
+        paused.clear()
+        paused.add("model-a")
+        worker.take_tenant_turn()
+
+        assert ch.get_batch_rows.call_count == 3
+
+    def test_a_page_written_in_full_does_not_lead_to_a_skip(self):
+        a = self._row(1, "model-a")
+        paused: set[str] = set()
+        worker, ch = self._worker([[a, a], [a]], paused, {"value": -100})
+
+        worker.take_tenant_turn()  # written in full, with a row past the page
+        paused.add("model-a")  # paused by another batch's throttle
+        worker.take_tenant_turn()
+
+        assert ch.get_batch_rows.call_count == 2
+
+    def test_a_batch_past_its_grace_is_closed_out_while_its_model_is_paused(self):
+        a = self._row(1, "model-a")
+        seconds_past = {"value": -100}
+        worker, ch = self._worker([[a]], {"model-a"}, seconds_past)
+
+        worker.take_tenant_turn()  # the page defers
+        seconds_past["value"] = 500
+        turn = worker.take_tenant_turn()
+
+        ch.fail_remaining_rows.assert_called_once_with(BATCH_1, DEADLINE_PASSED_ERROR)
+        assert turn.completed == 1
 
 
 class TestDeadlineCloseOut:
@@ -1357,7 +1524,24 @@ class TestDeadlineCloseOut:
         closed = [c.args[0] for c in ch.fail_remaining_rows.call_args_list]
         assert closed == [BATCH_1, BATCH_2]
         ch.get_batch_rows.assert_called_once_with(BATCH_3)
-        assert turn.wrote and turn.completed
+        # Two close-outs, and the page completes the third batch.
+        assert turn == TenantTurn(wrote=True, completed=3)
+
+    def test_an_error_after_close_outs_keeps_what_they_did(self):
+        ch = MagicMock()
+        ch.get_pending_batches.return_value = [
+            PendingBatch(BATCH_1, 500, True),
+            PendingBatch(BATCH_2, 400, True),
+            PendingBatch(BATCH_3, -100, True),
+        ]
+        ch.fail_remaining_rows.return_value = 1
+        ch.get_batch_counts.return_value = (1, 1, 0)
+        ch.get_batch_rows.side_effect = RuntimeError("bug")
+        service = _make_service(ch_mock=ch)
+
+        turn = service.take_tenant_turn()
+
+        assert turn == TenantTurn(wrote=True, completed=2, errored=True)
 
     def test_grace_is_configurable(self):
         ch = MagicMock()
