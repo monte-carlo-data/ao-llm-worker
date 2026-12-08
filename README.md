@@ -281,10 +281,13 @@ discovery finds it, and nothing otherwise. A pinned database never widens what
 the worker serves. Leave it unset to serve every database the user's grants
 reach.
 
-- **Isolation.** An error in a tenant's turn ends that tenant's turn and is
-  logged as `tenant_error`. After 3 consecutive failed turns of the same batch,
-  the worker sets it aside until it is past its deadline plus
-  `DEADLINE_GRACE_SECONDS`, then closes it out. Transient errors don't count:
+- **Isolation.** An error in a tenant's turn is logged as `tenant_error`. An
+  error taking a page ends that tenant's turn. A failed close-out doesn't, so
+  the turn moves on to the tenant's next batch. After 3 consecutive failures of
+  the same batch, the worker sets it aside. A set-aside batch is skipped until
+  it is more than `DEADLINE_GRACE_SECONDS` past its deadline and 5 minutes have
+  passed since it was set aside. Then the worker closes it out, and each failed
+  close-out restarts the 5 minutes. Transient errors don't count toward the 3:
   connection errors, timeouts, server overload and Keeper errors. A successful
   turn resets the count. The other tenants carry on. An authentication failure
   (ClickHouse code 516) stops the worker.
@@ -420,7 +423,7 @@ src/llm_worker/
   main.py         -- polling loop, tenant rotation, batch orchestration, graceful shutdown
   tenants.py      -- tenant discovery from the user's grants, per-tenant clients
   executor.py     -- provider-agnostic thread pool, retry, throttle deferral, and result mapping
-  errors.py       -- content-free error fields for logs
+  errors.py       -- error classification (fatal/transient) and content-free error fields for logs
   call_context.py -- the tenant, batch and row each model call is for
   throttle.py     -- per-model pause shared by worker threads when a backend throttles
   contract.py     -- MC eval contract v1 types + input normalization

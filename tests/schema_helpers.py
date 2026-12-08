@@ -23,9 +23,7 @@ DROP_WAIT_COLUMN = (
 # The schemas the ClickHouse tests run on, by name: whether each has
 # llm_batches.max_wait_seconds.
 SCHEMAS = {
-    # An older chart's schema, without the column.
     "without_wait": False,
-    # A newer schema with the column.
     "with_wait": True,
 }
 

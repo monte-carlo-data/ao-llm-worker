@@ -133,6 +133,11 @@ class ClickHouseClient:
         """The most rows in a page of a batch."""
         return self._batch_page_size
 
+    @property
+    def deadline_grace_seconds(self) -> int:
+        """Seconds past its deadline before a batch is closed out."""
+        return self._deadline_grace_seconds
+
     def close(self) -> None:
         self._client.close()
 

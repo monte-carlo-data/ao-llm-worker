@@ -123,8 +123,7 @@ class LLMProvider(ABC):
 
     Every backend call a provider makes must go through :meth:`_attributed_call`,
     directly or through :meth:`_complete_with_temperature_fallback`, so each call
-    logs one ``llm_call`` line attributed to its row. A call that bypasses it is
-    invisible to that attribution.
+    logs one ``llm_call`` line attributed to its row.
     """
 
     # Request features this provider supports, published in llm_worker_info. The
