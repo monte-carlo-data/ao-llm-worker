@@ -96,6 +96,10 @@ def _has_wait_column(ch_client) -> bool:
     return ch_client._has_column("llm_batches", "max_wait_seconds")
 
 
+def _schema_has_wait_column(request) -> bool:
+    return SCHEMAS[request.node.callspec.params["ch_client"]]
+
+
 @pytest.fixture
 def wait_column(request, ch_client):
     """Run only on the schema with llm_batches.max_wait_seconds.
@@ -103,16 +107,20 @@ def wait_column(request, ch_client):
     Skips on the schema meant to lack the column, and fails on the one meant to
     have it, so a schema that loses the column can't skip these tests silently.
     """
-    if not SCHEMAS[request.node.callspec.params["ch_client"]]:
+    if not _schema_has_wait_column(request):
         pytest.skip("needs the max_wait_seconds column")
     assert _has_wait_column(ch_client), "the schema is missing max_wait_seconds"
 
 
 @pytest.fixture
-def no_wait_column(ch_client):
-    """Run only on the schema without llm_batches.max_wait_seconds."""
-    if _has_wait_column(ch_client):
+def no_wait_column(request, ch_client):
+    """Run only on the schema without llm_batches.max_wait_seconds.
+
+    Fails, rather than skips, if that schema gains the column.
+    """
+    if _schema_has_wait_column(request):
         pytest.skip("needs a schema without max_wait_seconds")
+    assert not _has_wait_column(ch_client), "the schema has max_wait_seconds"
 
 
 class TestGetPendingBatches:
@@ -155,13 +163,34 @@ class TestPendingBatchDeadlines:
     def test_close_outs_then_meetable_batches_then_the_grace_window(
         self, ch_client, wait_column
     ):
-        # Ids in the reverse of the expected order, so id order can't pass.
-        in_grace, meetable, overdue = BATCH_1, BATCH_2, BATCH_3
+        # Ids in neither ascending nor descending order, so id order can't pass.
+        in_grace, meetable, overdue = BATCH_2, BATCH_1, BATCH_3
         _insert_pending_at(ch_client, in_grace, 900, max_wait_seconds=850)  # 50 s past
         _insert_pending_at(ch_client, meetable, 100, max_wait_seconds=850)  # due in 750 s
         _insert_pending_at(ch_client, overdue, 1100, max_wait_seconds=850)  # 250 s past
 
         assert _pending_ids(ch_client) == [overdue, meetable, in_grace]
+
+    def test_the_grace_window_is_least_overdue_first(self, ch_client, wait_column):
+        # Each its own wait, so creation order differs from deadline order. Id,
+        # oldest-first, newest-first and shortest-wait-first orders all differ.
+        _insert_pending_at(ch_client, BATCH_2, 855, max_wait_seconds=850)  # 5 s past
+        _insert_pending_at(ch_client, BATCH_3, 300, max_wait_seconds=240)  # 60 s past
+        _insert_pending_at(ch_client, BATCH_1, 355, max_wait_seconds=240)  # 115 s past
+
+        assert _pending_ids(ch_client) == [BATCH_2, BATCH_3, BATCH_1]
+
+    def test_the_configured_grace_decides_the_close_outs(self, ch_client, wait_column):
+        short_grace = ClickHouseClient(
+            client=ch_client._client, deadline_grace_seconds=30
+        )
+        _insert_pending_at(ch_client, BATCH_1, 100, max_wait_seconds=850)  # due in 750 s
+        _insert_pending_at(ch_client, BATCH_2, 290, max_wait_seconds=240)  # 50 s past
+
+        # Past a 30 s grace, the batch sorts first as a close-out; inside the
+        # default grace it would sort last.
+        assert _pending_ids(short_grace) == [BATCH_2, BATCH_1]
+        assert _pending_ids(ch_client) == [BATCH_1, BATCH_2]
 
     def test_past_deadline_on_clickhouse_clock(self, ch_client, wait_column):
         _insert_pending_at(ch_client, BATCH_1, 300, max_wait_seconds=240)
@@ -211,6 +240,16 @@ class TestGetBatchRows:
 
         assert 0 <= ages[ROW_1] < 60
         assert 1200 <= ages[ROW_2] < 1260
+
+    def test_returns_a_page_and_one_row_past_it(self, ch_client):
+        small_pages = ClickHouseClient(client=ch_client._client, batch_page_size=2)
+        rows = [UUID(int=0x11 + n) for n in range(4)]
+        for row_id in rows:
+            _insert_input(ch_client, BATCH_1, row_id)
+
+        fetched = [r.row_id for r in small_pages.get_batch_rows(BATCH_1)]
+
+        assert fetched == rows[:3]
 
     def test_returns_all_rows(self, ch_client):
         _insert_input(ch_client, BATCH_1, ROW_1, "model-a", "prompt 1")

@@ -279,6 +279,31 @@ class TestProcessSingleBatch:
         assert batch_status[3] == 0  # failed_rows
 
 
+    def test_a_whole_number_of_pages_completes_with_its_last_page(
+        self, ch_client, mocker
+    ):
+        from llm_worker.clickhouse import ClickHouseClient
+
+        small_page_client = ClickHouseClient(
+            client=ch_client._client, batch_page_size=2
+        )
+        for row_id in [ROW_1, ROW_2, ROW_3, ROW_4]:
+            _insert_input(ch_client, BATCH_1, row_id)
+        mock_boto = mocker.Mock()
+        mock_boto.converse.return_value = _text_response("done")
+        service = _make_service(small_page_client, mock_boto)
+
+        turns = [service.process_batch_page(BATCH_1) for _ in range(2)]
+
+        assert turns == [
+            BatchTurn(TurnStatus.PAGE_WRITTEN, results_written=2),
+            BatchTurn(TurnStatus.COMPLETED, results_written=2),
+        ]
+        batch_status = _get_batch_status(ch_client, BATCH_1)
+        assert batch_status is not None
+        assert batch_status[:3] == ("complete", 4, 4)
+
+
 class TestThrottledBatches:
     def test_throttled_batch_stays_pending_then_completes(self, ch_client, mocker):
         _insert_input(ch_client, BATCH_1, ROW_1, "hello")

@@ -1,4 +1,6 @@
-"""Content-free descriptions of exceptions, for logs.
+"""Classifies exceptions (fatal, transient) and describes them for logs.
+
+The descriptions leave out the exception's content.
 
 An exception's message can echo prompt text, model output, or SQL with row data,
 so logs name an exception by its type and, for a ClickHouse server error, its

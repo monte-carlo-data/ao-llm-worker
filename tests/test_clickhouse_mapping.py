@@ -120,6 +120,22 @@ def test_an_empty_ca_file_falls_back_to_the_system_trust_store(
     assert "ch_ca_cert_empty" in [r.getMessage() for r in caplog.records]
 
 
+def test_a_missing_ca_bundle_stops_the_client_from_being_built(mocker, tmp_path):
+    get_client = mocker.patch("llm_worker.clickhouse.clickhouse_connect.get_client")
+    config = ClickHouseConfig(
+        host="ch",
+        port=8443,
+        user="llm_worker",
+        password="pw",
+        ca_cert=str(tmp_path / "missing.pem"),
+    )
+
+    with pytest.raises(FileNotFoundError):
+        ClickHouseClient(config)
+
+    get_client.assert_not_called()
+
+
 def test_a_ca_bundle_makes_the_connection_verify_the_server(mocker, tmp_path):
     """Built with clickhouse-connect itself, not a mock, so its handling of the
     settings is what's checked. Nothing listens on the port, so the client

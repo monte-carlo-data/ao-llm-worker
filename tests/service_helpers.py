@@ -6,6 +6,7 @@ from dataclasses import replace
 from uuid import UUID
 
 from llm_worker.clickhouse import ClickHouseClient
+from llm_worker.config import DEFAULT_DEADLINE_GRACE_SECONDS
 from llm_worker.main import BatchTurn, LLMWorkerService, TenantWorker, TurnStatus
 from llm_worker.tenants import TenantRegistry
 
@@ -21,15 +22,17 @@ def one_tenant_registry(ch: ClickHouseClient) -> TenantRegistry:
 class OneTenantService(LLMWorkerService):
     """The real service, serving one tenant whose client is ``ch``.
 
-    Per-batch calls such as ``process_single_batch`` go to that tenant's worker,
-    the same one ``run()`` uses.
+    Per-batch calls such as ``process_batch_page`` go to that tenant's worker, the
+    same one ``run()`` uses.
     """
 
     def __init__(self, ch: ClickHouseClient, *args, **kwargs):
-        # A mock client's page size defaults to the worker's, so a page shorter
-        # than that is the batch's last.
+        # A mock client's page size defaults to the worker's, so a fetch with no
+        # row past the page is the batch's last.
         if isinstance(ch, MagicMock) and not isinstance(ch.batch_page_size, int):
             ch.batch_page_size = 100
+        if isinstance(ch, MagicMock) and not isinstance(ch.deadline_grace_seconds, int):
+            ch.deadline_grace_seconds = DEFAULT_DEADLINE_GRACE_SECONDS
         # A mock executor's models are never paused unless a test says so.
         executor = args[0] if args else kwargs.get("executor")
         if isinstance(executor, MagicMock) and not isinstance(

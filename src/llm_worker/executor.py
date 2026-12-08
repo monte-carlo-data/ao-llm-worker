@@ -80,6 +80,18 @@ class Deferred:
 RowOutcome = LLMResult | Deferred
 
 
+@dataclass(frozen=True)
+class FlushPoint:
+    """Marks the point in a page's stream where a stopping worker should write
+    the results it holds, while calls are still in flight."""
+
+
+FLUSH = FlushPoint()
+
+# What a page's stream yields: an outcome per row, and at most one flush point.
+StreamItem = RowOutcome | FlushPoint
+
+
 class BatchExecutor:
     def __init__(
         self,
@@ -195,8 +207,8 @@ class BatchExecutor:
     def _deferred(
         input_row: LLMInput, reason: DeferralReason, error_code: str = ""
     ) -> Deferred:
-        # A paused model defers every row on it each pass, so those deferrals log
-        # at DEBUG. The batch's own batch_deferred line counts them.
+        # One throttle pauses the model, so every remaining row on it in the page
+        # defers; those log at DEBUG. The batch's batch_deferred line counts them.
         level = logging.DEBUG if reason is DeferralReason.MODEL_PAUSED else logging.INFO
         logger.log(
             level,
@@ -393,8 +405,14 @@ class BatchExecutor:
 
     def process_batch_iter(
         self, inputs: list[LLMInput], *, database: str | None = None
-    ) -> Iterator[RowOutcome]:
+    ) -> Iterator[StreamItem]:
+        """Run a page of rows, yielding each row's outcome once.
+
+        The first wait after the worker starts stopping yields ``FLUSH``, so the
+        consumer can write the results it holds while slow calls drain.
+        """
         abort_event = threading.Event()
+        flushed = False
         pending_inputs = iter(inputs)
         aborted_rows: list[LLMInput] = []
         # Every row's age is measured from when its page was received.
@@ -438,6 +456,9 @@ class BatchExecutor:
                         deferred.append(outcome)
                     else:
                         yield outcome
+                if not flushed and self._stop_event.is_set():
+                    flushed = True
+                    yield FLUSH
 
                 if abort_event.is_set():
                     aborted_rows.extend(list(pending_inputs))
@@ -474,6 +495,9 @@ class BatchExecutor:
                         deferred.append(outcome)
                     else:
                         yield outcome
+                if not flushed and self._stop_event.is_set():
+                    flushed = True
+                    yield FLUSH
 
         for row in aborted_rows:
             logger.info(
@@ -493,4 +517,8 @@ class BatchExecutor:
     def process_batch(
         self, inputs: list[LLMInput], *, database: str | None = None
     ) -> list[RowOutcome]:
-        return list(self.process_batch_iter(inputs, database=database))
+        return [
+            item
+            for item in self.process_batch_iter(inputs, database=database)
+            if not isinstance(item, FlushPoint)
+        ]

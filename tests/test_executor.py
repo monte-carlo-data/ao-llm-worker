@@ -8,7 +8,13 @@ from botocore.exceptions import ClientError
 
 from llm_worker.clickhouse import LLMInput, LLMResult
 from llm_worker.config import BedrockConfig
-from llm_worker.executor import BatchExecutor, Deferred, DeferralReason
+from llm_worker.executor import (
+    FLUSH,
+    BatchExecutor,
+    Deferred,
+    DeferralReason,
+    FlushPoint,
+)
 from llm_worker.providers.base import ErrorDisposition, LLMProvider, LLMResponse
 from llm_worker.providers.bedrock import BedrockProvider
 from llm_worker.throttle import ThrottleGate
@@ -433,6 +439,116 @@ class TestProcessBatch:
         worker.join(timeout=1)
 
         assert peak <= 2
+
+
+class TestFlushPoint:
+    """A stopping worker gets one flush point while a slow call is in flight,
+    so it can write the results it already holds."""
+
+    @staticmethod
+    def _stream(executor, inputs):
+        """Run the page on a thread, recording each item and when it arrived."""
+        items: list = []
+        arrived = threading.Condition()
+
+        def consume():
+            for item in executor.process_batch_iter(inputs):
+                with arrived:
+                    items.append(item)
+                    arrived.notify_all()
+
+        thread = threading.Thread(target=consume)
+        thread.start()
+        return thread, items, arrived
+
+    @staticmethod
+    def _wait_for(items, arrived, predicate, timeout):
+        with arrived:
+            return arrived.wait_for(lambda: predicate(items), timeout=timeout)
+
+    def test_fires_while_a_slow_call_is_in_flight(self):
+        release = threading.Event()
+        stop_event = threading.Event()
+
+        def complete(request):
+            if "slow" in str(request):
+                release.wait(timeout=5)
+            return LLMResponse({"output_text": "ok"}, 0, 0)
+
+        executor = _executor(
+            FakeProvider(complete), max_workers=2, stop_event=stop_event
+        )
+        inputs = [
+            _make_input(row_id=UUID(int=1), prompt="quick"),
+            _make_input(row_id=UUID(int=2), prompt="slow"),
+        ]
+        thread, items, arrived = self._stream(executor, inputs)
+        try:
+            assert self._wait_for(items, arrived, lambda i: len(i) == 1, 2)
+            stop_event.set()
+
+            assert self._wait_for(items, arrived, lambda i: FLUSH in i, 1.5)
+            assert not release.is_set()  # the slow call is still in flight
+        finally:
+            release.set()
+            thread.join(timeout=5)
+
+        assert items.count(FLUSH) == 1
+        assert [type(i) for i in items] == [LLMResult, FlushPoint, LLMResult]
+
+    def test_fires_while_a_call_drains_after_an_abort(self):
+        release = threading.Event()
+        slow_started = threading.Event()
+        stop_event = threading.Event()
+
+        def complete(request):
+            if "slow" in str(request):
+                slow_started.set()
+                release.wait(timeout=5)
+                return LLMResponse({"output_text": "ok"}, 0, 0)
+            slow_started.wait(timeout=5)
+            raise _Auth("denied")  # aborts the batch
+
+        executor = _executor(
+            FakeProvider(complete), max_workers=2, stop_event=stop_event
+        )
+        inputs = [
+            _make_input(row_id=UUID(int=1), prompt="abort"),
+            _make_input(row_id=UUID(int=2), prompt="slow"),
+            _make_input(row_id=UUID(int=3), prompt="never sent"),
+        ]
+        thread, items, arrived = self._stream(executor, inputs)
+        try:
+            assert self._wait_for(items, arrived, lambda i: len(i) == 1, 2)
+            time.sleep(0.2)  # the abort ends the main loop; the slow call drains
+            stop_event.set()
+
+            assert self._wait_for(items, arrived, lambda i: FLUSH in i, 1.5)
+            assert not release.is_set()
+        finally:
+            release.set()
+            thread.join(timeout=5)
+
+        assert items.count(FLUSH) == 1
+
+    def test_does_not_fire_unless_the_worker_is_stopping(self):
+        inputs = [_make_input(row_id=UUID(int=i)) for i in range(3)]
+
+        items = list(_executor(FakeProvider()).process_batch_iter(inputs))
+
+        assert FLUSH not in items
+
+    def test_process_batch_returns_only_row_outcomes(self):
+        stop_event = threading.Event()
+        stop_event.set()
+        inputs = [_make_input(row_id=UUID(int=i)) for i in range(3)]
+
+        outcomes = _executor(FakeProvider(), stop_event=stop_event).process_batch(
+            inputs
+        )
+
+        assert len(outcomes) == 3
+        assert not any(isinstance(o, FlushPoint) for o in outcomes)
 
 
 _OUTPUT_FORMAT = {
