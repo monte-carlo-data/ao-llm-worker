@@ -49,6 +49,7 @@ class _Tenant:
         # One-row pages. Like the real fetch, each returns the next row too
         # while one remains, so the batch completes in the turn of its last page.
         self.client.batch_page_size = 1
+        self.client.deadline_grace_seconds = 120
         self.client.get_pending_batches.return_value = _pending(batch_id)
         remaining = [_row(batch_id, n) for n in range(pages)]
 

@@ -13,6 +13,7 @@ from llm_worker.config import BedrockConfig
 from llm_worker.executor import FLUSH, BatchExecutor, Deferred, DeferralReason
 from tests.service_helpers import OneTenantService, run_batch_to_end
 from llm_worker.main import (
+    CLOSE_OUT_RETRY_SECONDS,
     DEADLINE_PASSED_ERROR,
     BATCH_STATE_RETENTION_SECONDS,
     WORKER_INFO_REPUBLISH_SECONDS,
@@ -225,7 +226,7 @@ class TestPollingLoop:
 
 
 class TestBatchWrites:
-    def test_process_single_batch_writes_completed_results(self):
+    def test_a_batch_run_to_its_end_writes_completed_results(self):
         ch = MagicMock()
         executor = MagicMock()
         result = LLMResult(BATCH_1, UUID(int=1), '{"output_text":"ok"}', "complete", "")
@@ -1213,6 +1214,19 @@ class TestPollLoopErrorHandling:
         assert (error.consecutive_failures, error.quarantined) == (1, False)
         assert "bug" not in caplog.text
 
+    def test_a_failing_close_out_does_not_end_the_turn(self):
+        worker, ch = self._worker(
+            lambda: [PendingBatch(BATCH_1, 500, True), PendingBatch(BATCH_2, -100, True)],
+            {},
+        )
+        ch.fail_remaining_rows.side_effect = RuntimeError("bug")
+
+        turn = worker.take_tenant_turn()
+
+        ch.fail_remaining_rows.assert_called_once_with(BATCH_1, DEADLINE_PASSED_ERROR)
+        assert self._fetched(ch) == [BATCH_2]
+        assert turn.errored
+
     def test_a_batch_is_set_aside_after_three_failures(self, caplog):
         worker, ch = self._worker(
             lambda: _pending(BATCH_1), {BATCH_1: RuntimeError("bug")}
@@ -1257,7 +1271,9 @@ class TestPollLoopErrorHandling:
             (True, 0)
         }
 
-    def test_a_set_aside_batch_is_closed_out_once_its_grace_passes(self):
+    def test_a_set_aside_batch_is_closed_out_once_its_grace_passes(self, mocker):
+        clock = {"now": 1000.0}
+        mocker.patch("llm_worker.main.time.monotonic", side_effect=lambda: clock["now"])
         due = {"seconds_past": -100}
         worker, ch = self._worker(
             lambda: [PendingBatch(BATCH_1, due["seconds_past"], True)],
@@ -1269,6 +1285,9 @@ class TestPollLoopErrorHandling:
 
         worker.take_tenant_turn()  # still inside its deadline: skipped
         due["seconds_past"] = 500
+        worker.take_tenant_turn()  # due, but inside the retry wait: skipped
+        ch.fail_remaining_rows.assert_not_called()
+        clock["now"] += CLOSE_OUT_RETRY_SECONDS
         turn = worker.take_tenant_turn()
 
         ch.get_batch_rows.assert_not_called()
@@ -1276,6 +1295,31 @@ class TestPollLoopErrorHandling:
         assert ch.write_batch_status.call_args.args[:2] == (BATCH_1, "complete")
         assert turn.completed
         assert BATCH_1 not in worker._quarantined
+
+    def test_a_set_aside_batch_whose_close_out_keeps_failing_is_retried_after_the_wait(
+        self, mocker
+    ):
+        clock = {"now": 1000.0}
+        mocker.patch("llm_worker.main.time.monotonic", side_effect=lambda: clock["now"])
+        worker, ch = self._worker(
+            lambda: [PendingBatch(BATCH_1, 500, True), PendingBatch(BATCH_2, -100, True)],
+            {},
+        )
+        ch.fail_remaining_rows.side_effect = RuntimeError("bug")
+
+        for _ in range(3):
+            worker.take_tenant_turn()
+        assert ch.fail_remaining_rows.call_count == 3
+        assert BATCH_1 in worker._quarantined
+
+        worker.take_tenant_turn()  # set aside: not attempted
+        assert ch.fail_remaining_rows.call_count == 3
+
+        clock["now"] += CLOSE_OUT_RETRY_SECONDS
+        worker.take_tenant_turn()
+        assert ch.fail_remaining_rows.call_count == 4
+        # The on-time batch got its page in every turn.
+        assert self._fetched(ch) == [BATCH_2] * 5
 
     def test_a_set_aside_batch_missing_from_one_fetch_stays_set_aside(self):
         fetch = {"batches": _pending(BATCH_1)}
@@ -1547,13 +1591,13 @@ class TestDeadlineCloseOut:
         ch = MagicMock()
         ch.get_batch_rows.return_value = []
         ch.get_batch_counts.return_value = (0, 0, 0)
+        ch.deadline_grace_seconds = 600
         service = OneTenantService(
             ch,
             MagicMock(),
             1,
             worker_info=WORKER_INFO,
             stop_event=threading.Event(),
-            deadline_grace_seconds=600,
         )
 
         service.take_turn(PendingBatch(BATCH_1, 500, True))

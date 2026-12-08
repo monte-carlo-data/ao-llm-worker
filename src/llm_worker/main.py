@@ -21,7 +21,7 @@ from tenacity import (
 )
 
 from llm_worker.clickhouse import ClickHouseClient, LLMResult, PendingBatch
-from llm_worker.config import DEFAULT_DEADLINE_GRACE_SECONDS, ServiceConfig, load_config
+from llm_worker.config import ServiceConfig, load_config
 from llm_worker.errors import error_fields, is_fatal, is_transient
 from llm_worker.executor import BatchExecutor, Deferred, FlushPoint, StreamItem
 from llm_worker.providers import create_provider, load_provider_config
@@ -44,8 +44,12 @@ WORKER_INFO_RETRY_SECONDS = 30
 # The result error for a row whose batch passed its deadline before the row ran.
 DEADLINE_PASSED_ERROR = "deadline passed before the row was evaluated"
 # Consecutive failed turns, not counting transient errors, after which a batch is
-# set aside until it is due to be closed out.
+# set aside. A set-aside batch is skipped until it is due to be closed out. Then
+# it is tried again once CLOSE_OUT_RETRY_SECONDS have passed since it was set
+# aside or since its last failed close-out.
 QUARANTINE_AFTER_FAILURES = 3
+# How long a set-aside batch waits between close-out attempts.
+CLOSE_OUT_RETRY_SECONDS = 300
 # A batch is closed out within minutes of its deadline, so per-batch state this
 # old belongs to a batch something else completed.
 BATCH_STATE_RETENTION_SECONDS = 24 * 60 * 60
@@ -119,7 +123,6 @@ class TenantWorker:
         *,
         worker_info: WorkerInfo,
         stop_event: threading.Event,
-        deadline_grace_seconds: int = DEFAULT_DEADLINE_GRACE_SECONDS,
     ):
         self._ch = ch
         self._executor = executor
@@ -129,17 +132,16 @@ class TenantWorker:
         self._stop_event = stop_event
         self._worker_info = worker_info
         self._worker_info_next_at: float | None = None
-        self._deadline_grace_seconds = deadline_grace_seconds
-        # Per-batch state, by when it was recorded (monotonic seconds):
-        # batches this worker has fetched rows for and not yet completed,
+        # Per-batch state. Each entry carries when it was recorded (monotonic
+        # seconds), for _forget_old_batch_state.
+        # Batches this worker has fetched rows for and not yet completed.
         self._started_batches: dict[UUID, float] = {}
-        # consecutive failed turns not counting transient errors,
+        # Consecutive failed turns, not counting transient errors.
         self._failures: dict[UUID, tuple[int, float]] = {}
-        # batches set aside after repeated failures, skipped until they are due
-        # to be closed out,
+        # Batches set aside; see QUARANTINE_AFTER_FAILURES.
         self._quarantined: dict[UUID, float] = {}
-        # and the models of each batch whose last page deferred rows, to skip
-        # it while those models are all paused without fetching its rows again.
+        # The models of the batch's last deferring page. While all of them are
+        # paused, the batch is skipped without fetching its rows.
         self._batch_models: dict[UUID, tuple[frozenset[str], float]] = {}
 
     @property
@@ -153,9 +155,9 @@ class TenantWorker:
 
         The pending batches are fetched fresh, so their deadlines are current. A
         batch whose models are all paused, or whose page deferred every row, is
-        passed over for the next. An error ends the turn and counts against its
-        batch; after QUARANTINE_AFTER_FAILURES consecutive failures that aren't
-        transient, the batch is set aside until it is due to be closed out.
+        passed over for the next. An error taking a page ends the turn; a failed
+        close-out doesn't. Each error counts against its batch (see
+        QUARANTINE_AFTER_FAILURES).
 
         Raises:
             Exception: An error that should stop the worker (see
@@ -163,7 +165,7 @@ class TenantWorker:
         """
         self._maybe_publish_worker_info()
         self._forget_old_batch_state()
-        wrote = deferred = False
+        wrote = deferred = errored = False
         completed = 0
         for batch in self._ch.get_pending_batches():
             if self._should_stop:
@@ -180,6 +182,10 @@ class TenantWorker:
                 if is_fatal(exc):
                     raise
                 self._record_failure(batch.batch_id, exc)
+                errored = True
+                # A close-out makes no model call, so it doesn't use up the turn.
+                if closing_out:
+                    continue
                 return TenantTurn(
                     wrote=wrote, completed=completed, deferred=deferred, errored=True
                 )
@@ -196,11 +202,14 @@ class TenantWorker:
                 wrote=wrote,
                 completed=completed,
                 deferred=deferred or turn.status is TurnStatus.DEFERRED,
+                errored=errored,
             )
-        return TenantTurn(wrote=wrote, completed=completed, deferred=deferred)
+        return TenantTurn(
+            wrote=wrote, completed=completed, deferred=deferred, errored=errored
+        )
 
     def _due_for_close_out(self, batch: PendingBatch) -> bool:
-        return batch.seconds_past_deadline > self._deadline_grace_seconds
+        return batch.seconds_past_deadline > self._ch.deadline_grace_seconds
 
     def _models_paused(self, batch_id: UUID) -> bool:
         entry = self._batch_models.get(batch_id)
@@ -216,8 +225,12 @@ class TenantWorker:
         return True
 
     def _set_aside(self, batch: PendingBatch) -> bool:
-        return batch.batch_id in self._quarantined and not self._due_for_close_out(
-            batch
+        since = self._quarantined.get(batch.batch_id)
+        if since is None:
+            return False
+        return (
+            not self._due_for_close_out(batch)
+            or time.monotonic() - since < CLOSE_OUT_RETRY_SECONDS
         )
 
     def _record_failure(self, batch_id: UUID, exc: Exception) -> None:
@@ -225,7 +238,10 @@ class TenantWorker:
         failures = self._failures.get(batch_id, (0, 0.0))[0]
         if not transient:
             failures += 1
-        quarantined = failures >= QUARANTINE_AFTER_FAILURES
+        # A failed close-out of a set-aside batch restarts its wait.
+        quarantined = (
+            batch_id in self._quarantined or failures >= QUARANTINE_AFTER_FAILURES
+        )
         if quarantined:
             self._failures.pop(batch_id, None)
             self._quarantined[batch_id] = time.monotonic()
@@ -523,7 +539,6 @@ class LLMWorkerService:
         *,
         worker_info: WorkerInfo,
         stop_event: threading.Event,
-        deadline_grace_seconds: int = DEFAULT_DEADLINE_GRACE_SECONDS,
     ):
         self._tenants = tenants
         self._executor = executor
@@ -531,7 +546,6 @@ class LLMWorkerService:
         self._worker_info = worker_info
         # Set on SIGTERM/SIGINT or stop(); shared with the executor and every TenantWorker.
         self._stop_event = stop_event
-        self._deadline_grace_seconds = deadline_grace_seconds
         self._workers: dict[str, TenantWorker] = {}
 
     @property
@@ -603,7 +617,6 @@ class LLMWorkerService:
                 self._poll_interval,
                 worker_info=self._worker_info,
                 stop_event=self._stop_event,
-                deadline_grace_seconds=self._deadline_grace_seconds,
             )
             self._workers[database] = worker
         return worker
@@ -684,7 +697,6 @@ def _run() -> None:
             capabilities=provider.capabilities,
         ),
         stop_event=stop_event,
-        deadline_grace_seconds=config.deadline_grace_seconds,
     )
     try:
         service.run()
