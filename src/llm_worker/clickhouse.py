@@ -130,7 +130,7 @@ class ClickHouseClient:
 
     @property
     def batch_page_size(self) -> int:
-        """The most rows ``get_batch_rows`` returns."""
+        """The most rows in a page of a batch."""
         return self._batch_page_size
 
     def close(self) -> None:
@@ -241,7 +241,7 @@ class ClickHouseClient:
         First the batches more than the grace past their deadline, which are
         closed out without a model call. Then the batches that can still meet
         their deadline, earliest deadline first. Last the batches inside the
-        grace, whose readers may still be polling.
+        grace, least overdue first, whose readers may still be polling.
         """
         if self._has_column("llm_batches", "max_wait_seconds"):
             recorded_wait = "anyIf(max_wait_seconds, status = 'pending')"
@@ -269,7 +269,7 @@ class ClickHouseClient:
                     seconds_past_deadline <= 0, 1,
                     2
                 ),
-                seconds_past_deadline DESC,
+                abs(seconds_past_deadline),
                 batch_id
             LIMIT {pending_batch_limit:UInt32}
         """,
@@ -289,6 +289,8 @@ class ClickHouseClient:
         ]
 
     def get_batch_rows(self, batch_id: UUID) -> list[LLMInput]:
+        """The batch's rows without a result, in row order: a page, plus one more
+        row when the batch has rows past the page."""
         result = self._client.query(
             """
             SELECT
@@ -309,7 +311,7 @@ class ClickHouseClient:
             ORDER BY row_id
             LIMIT {page_size:UInt32}
         """,
-            parameters={"batch_id": batch_id, "page_size": self._batch_page_size},
+            parameters={"batch_id": batch_id, "page_size": self._batch_page_size + 1},
         )
         return [
             LLMInput(

@@ -18,7 +18,8 @@ The worker runs a continuous loop of passes:
 2. **Poll** -- for each tenant, query its batches in `pending` status in the
    order to work them (see [Batch deadlines](#batch-deadlines)).
 3. **Process** -- each tenant gets one turn per pass. A turn closes out the
-   tenant's batches that are past their deadline, then takes one page of input
+   tenant's batches more than `DEADLINE_GRACE_SECONDS` past their deadline,
+   then takes one page of input
    rows from its most urgent batch that can make progress. A page invokes the
    configured LLM provider in parallel (`ThreadPoolExecutor`, `MAX_WORKERS`).
    A busy tenant gets one page per pass however long its backlog, and a new
@@ -30,11 +31,13 @@ The worker runs a continuous loop of passes:
    other without a wait.
 
 **Deadline order is per tenant.** Tenants take their turns one at a time, and a
-turn ends only when every call in its page has returned. So a batch can wait
-behind other tenants' pages, even pages for batches due later, and one slow call
-holds up every tenant until it returns. The wait across tenants grows with the
-number of busy tenants. A smaller `BATCH_PAGE_SIZE` shortens each turn. A
-single-tenant install isn't affected.
+turn ends only when the slowest call in its page returns. So a batch can wait
+behind every other busy tenant's turn, even turns for batches due later. One
+slow call holds up every tenant: with retries, it can take the per-call bound in
+[Shutdown](#shutdown) once per attempt, up to `RETRY_MAX_ATTEMPTS`, plus
+backoff. On Bedrock with the defaults that's about 50 minutes. A smaller
+`BATCH_PAGE_SIZE` shortens a typical turn while it's larger than `MAX_WORKERS`,
+but not a slow call. A single-tenant install isn't affected.
 
 **Run one worker per set of tenants.** The worker doesn't claim batches, so two
 workers serving the same tenant would process the same rows twice and write
@@ -86,12 +89,15 @@ tenant carries `database`.
   building the tenant's client or fetching its pending batches, logs the
   database, `error_type` and, when there is one, `clickhouse_code`.
 - **`tenant_discovery`** -- one per pass, with `path` (`system_tables` or
-  `show_databases`) and the number of `tenants` found.
+  `show_databases`) and the number of `tenants` found. With `CH_DATABASE` set,
+  `tenants` counts what discovery found before the pin narrows it.
   `tenant_discovery_failed` logs a failed discovery, and the worker keeps the
-  previous tenant set. `no_tenants_found` warns once while the worker can see
-  no tenant, and `pinned_database_not_found` warns once while the database
-  `CH_DATABASE` names is missing (see [Tenants](#tenants)). These are the only
-  signals when a worker serves nothing.
+  previous tenant set. `no_tenants_found` warns once while the worker serves
+  no tenant, including when the database `CH_DATABASE` names is missing and
+  other tenants are visible. `pinned_database_not_found` also warns once while
+  that database is missing (see [Tenants](#tenants)). When a worker serves
+  nothing, these warnings and `tenants: 0` in each `tenant_pass_completed` are
+  the signals.
 - **`tenant_pass_completed`** -- one per pass. Fields: `tenants`, `turns`,
   `batches_completed`, `turns_deferred`, `tenants_errored` and `duration_ms`.
   `tenants_changed` logs a change to the tenant set.
@@ -179,8 +185,11 @@ timeouts and connection errors, are retried up to `RETRY_MAX_ATTEMPTS` and then
 fail the row.
 
 The worker logs `llm_throttle_pause` when a model pauses and `row_deferred` for
-each deferred row, at DEBUG for a row whose model is paused. A turn that deferred rows logs `batch_deferred` instead of
+each deferred row. A turn that deferred rows logs `batch_deferred` instead of
 `batch_completed`, and a turn cut short by shutdown logs `batch_interrupted`.
+Rows deferred because their model is paused, and batches skipped because all
+their models are paused, log at DEBUG, below the worker's INFO level;
+`turns_deferred` in `tenant_pass_completed` counts the turns they affected.
 These logs carry error codes, never prompt or response content.
 
 ### Batch deadlines
@@ -195,7 +204,8 @@ table has no such column. ClickHouse measures both, never the worker's clock.
   1. batches more than `DEADLINE_GRACE_SECONDS` past their deadline, which are
      closed out without a model call;
   2. batches that can still meet their deadline, earliest deadline first;
-  3. batches inside the grace, whose readers may still be polling.
+  3. batches inside the grace, least overdue first, whose readers may still be
+     polling.
 - **Close-out.** Once a batch is more than `DEADLINE_GRACE_SECONDS` past its
   deadline, the worker writes the failed result `deadline passed before the row
   was evaluated` for every row without one, and marks the batch `complete`,
@@ -221,8 +231,9 @@ on Bedrock; `LLM_REQUEST_TIMEOUT_SECONDS` on Vertex and Foundry) on each of the
 SDK's own attempts, plus a few seconds of backoff between attempts: botocore
 makes 5 attempts by default, and the Anthropic SDK retries twice. Size the
 termination grace period with that in mind. Once the worker is stopping, it
-writes each result as its call returns, so a kill while slow calls drain loses
-only those calls. The next worker processes them again.
+writes the results it already holds within about a second, then each result as
+its call returns. So a kill while slow calls drain loses only those calls. The
+next worker processes them again.
 
 ## Quick start
 
@@ -252,8 +263,10 @@ All settings come from environment variables.
 
 The worker uses TLS when `CH_CA_CERT` is set or `CH_PORT` is 443 or 8443. It
 always verifies the server's certificate: against `CH_CA_CERT` when set, and
-against the system trust store otherwise. An empty `CH_CA_CERT` file counts as
-unset.
+against the system trust store otherwise. An empty `CH_CA_CERT` file still
+turns TLS on, but the certificate is checked against the system trust store,
+and the worker logs `ch_ca_cert_empty`. A path that doesn't exist stops the
+worker at startup.
 
 #### Tenants
 
@@ -281,11 +294,15 @@ reach.
 
 #### Upgrading
 
-- **`CH_DATABASE` unset.** Earlier versions served the user's default database.
-  The worker now serves every database holding `llm_batches` that its user can
-  see. Before upgrading, set `CH_DATABASE` or restrict the user's grants to the
-  databases it should serve. With `CH_DATABASE` set, the worker serves the same
-  database as before.
+- **`CH_DATABASE` unset.** Versions before 1.5.0 served the database named
+  `default` (the old default of `CH_DATABASE`). From 1.5.0 the worker serves
+  every database holding `llm_batches` that its user can see. To keep the old
+  behaviour, set `CH_DATABASE=default` before upgrading, or restrict the user's
+  grants. With `CH_DATABASE` set, the worker serves the same database as before.
+- **`CH_CA_CERT` is now enforced.** Earlier versions didn't check the server's
+  certificate against it. Before upgrading, confirm the bundle signs the
+  server's certificate, `CH_HOST` is one of the certificate's names, and the
+  file exists; otherwise the worker exits at startup.
 - **Batches already past their deadline.** On the first pass after the upgrade,
   pending batches more than `DEADLINE_GRACE_SECONDS` past their deadline are
   closed out as failed, without a model call. On a schema without
@@ -342,7 +359,7 @@ Model selection is per-request via each input row's `model_id`, not env-configur
 | Variable              | Default | Description                                    |
 | --------------------- | ------- | ---------------------------------------------- |
 | `POLL_INTERVAL`       | `10`    | Seconds between polling cycles when a pass wrote nothing |
-| `PENDING_BATCH_LIMIT` | `100`   | Max pending batches to fetch per poll, earliest deadline first |
+| `PENDING_BATCH_LIMIT` | `100`   | Max pending batches to fetch per poll, in the order in [Batch deadlines](#batch-deadlines) |
 | `BATCH_PAGE_SIZE`     | `100`   | Input rows fetched per page within a batch     |
 | `THROTTLE_PAUSE_MIN_SECONDS` | `1` | First pause for a throttled model, in seconds |
 | `THROTTLE_PAUSE_MAX_SECONDS` | `60` | Longest pause for a throttled model, in seconds |

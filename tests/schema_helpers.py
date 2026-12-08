@@ -7,18 +7,24 @@ from pathlib import Path
 CHART_SCHEMA_DIR = Path(__file__).parent / "chart_schema"
 SCHEMA_FILES = sorted(CHART_SCHEMA_DIR.glob("*.sql"))
 
-# The column a newer schema adds to llm_batches. The vendored chart doesn't have
-# it yet, so the tests add it to cover both schemas.
+# The column a newer schema adds to llm_batches. The tests add it to, or drop it
+# from, the vendored chart's schema, so both schemas stay covered whichever one
+# the chart has.
 ADD_WAIT_COLUMN = (
     "ALTER TABLE {database}.llm_batches ON CLUSTER '{{cluster}}'"
     " ADD COLUMN IF NOT EXISTS max_wait_seconds Nullable(UInt32)"
 )
+DROP_WAIT_COLUMN = (
+    "ALTER TABLE {database}.llm_batches ON CLUSTER '{{cluster}}'"
+    " DROP COLUMN IF EXISTS max_wait_seconds"
+)
 
 
-# The schemas the ClickHouse tests run on, by name: whether each has the column.
+# The schemas the ClickHouse tests run on, by name: whether each has
+# llm_batches.max_wait_seconds.
 SCHEMAS = {
-    # The chart's schema as vendored, without llm_batches.max_wait_seconds.
-    "chart": False,
+    # An older chart's schema, without the column.
+    "without_wait": False,
     # A newer schema with the column.
     "with_wait": True,
 }
@@ -30,8 +36,8 @@ def schema_statements(database: str, *, with_wait_column: bool) -> list[str]:
         path.read_text().strip().rstrip(";").replace("otel_traces.", f"{database}.")
         for path in SCHEMA_FILES
     ]
-    if with_wait_column:
-        statements.append(ADD_WAIT_COLUMN.format(database=database))
+    wait_column = ADD_WAIT_COLUMN if with_wait_column else DROP_WAIT_COLUMN
+    statements.append(wait_column.format(database=database))
     return statements
 
 
