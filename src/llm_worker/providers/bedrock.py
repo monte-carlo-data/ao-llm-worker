@@ -31,6 +31,7 @@ from botocore.exceptions import (
 
 from llm_worker.config import DEFAULT_MAX_WORKERS, BedrockConfig
 from llm_worker.contract import ContractRequest, resolve_model_ref
+from llm_worker.errors import error_fields
 from llm_worker.providers.base import (
     ErrorDisposition,
     LLMProvider,
@@ -135,7 +136,8 @@ class BedrockProvider(LLMProvider):
                 extra={
                     "model_id": model,
                     "resolved_model": resolved_model,
-                    "error": str(exc),
+                    **error_fields(exc),
+                    "error_code": self.error_code(exc),
                 },
             )
             response = self._converse(request, model, model)
@@ -179,6 +181,7 @@ class BedrockProvider(LLMProvider):
             is_rejection=_is_temperature_rejection,
             log_event="bedrock_temperature_unsupported",
             omit_temperature=omits_temperature(request),
+            resolved_model=resolved_model,
         )
 
     def classify_error(self, exc: BaseException) -> ErrorDisposition:
@@ -191,12 +194,24 @@ class BedrockProvider(LLMProvider):
             return ErrorDisposition.RETRY
         return ErrorDisposition.FAIL_ROW
 
+    def response_request_id(self, raw_response: object) -> str | None:
+        return _request_id(raw_response) if isinstance(raw_response, dict) else None
+
+    def error_request_id(self, exc: BaseException) -> str | None:
+        if isinstance(exc, ClientError):
+            return _request_id(exc.response)
+        return None
+
     def error_code(self, exc: BaseException) -> str:
         if isinstance(exc, ClientError):
             code = _error_code(exc)
             if code:
                 return code
         return super().error_code(exc)
+
+
+def _request_id(response) -> str | None:
+    return response.get("ResponseMetadata", {}).get("RequestId") or None
 
 
 def _is_temperature_rejection(exc: ClientError) -> bool:

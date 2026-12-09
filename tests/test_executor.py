@@ -1,13 +1,20 @@
 import json
+import logging
 import threading
 import time
 from uuid import UUID
 
 from botocore.exceptions import ClientError
 
-from llm_worker.clickhouse import LLMInput
+from llm_worker.clickhouse import LLMInput, LLMResult
 from llm_worker.config import BedrockConfig
-from llm_worker.executor import BatchExecutor, Deferred, DeferralReason
+from llm_worker.executor import (
+    FLUSH,
+    BatchExecutor,
+    Deferred,
+    DeferralReason,
+    FlushPoint,
+)
 from llm_worker.providers.base import ErrorDisposition, LLMProvider, LLMResponse
 from llm_worker.providers.bedrock import BedrockProvider
 from llm_worker.throttle import ThrottleGate
@@ -434,6 +441,116 @@ class TestProcessBatch:
         assert peak <= 2
 
 
+class TestFlushPoint:
+    """A stopping worker gets one flush point while a slow call is in flight,
+    so it can write the results it already holds."""
+
+    @staticmethod
+    def _stream(executor, inputs):
+        """Run the page on a thread, recording each item and when it arrived."""
+        items: list = []
+        arrived = threading.Condition()
+
+        def consume():
+            for item in executor.process_batch_iter(inputs):
+                with arrived:
+                    items.append(item)
+                    arrived.notify_all()
+
+        thread = threading.Thread(target=consume)
+        thread.start()
+        return thread, items, arrived
+
+    @staticmethod
+    def _wait_for(items, arrived, predicate, timeout):
+        with arrived:
+            return arrived.wait_for(lambda: predicate(items), timeout=timeout)
+
+    def test_fires_while_a_slow_call_is_in_flight(self):
+        release = threading.Event()
+        stop_event = threading.Event()
+
+        def complete(request):
+            if "slow" in str(request):
+                release.wait(timeout=5)
+            return LLMResponse({"output_text": "ok"}, 0, 0)
+
+        executor = _executor(
+            FakeProvider(complete), max_workers=2, stop_event=stop_event
+        )
+        inputs = [
+            _make_input(row_id=UUID(int=1), prompt="quick"),
+            _make_input(row_id=UUID(int=2), prompt="slow"),
+        ]
+        thread, items, arrived = self._stream(executor, inputs)
+        try:
+            assert self._wait_for(items, arrived, lambda i: len(i) == 1, 2)
+            stop_event.set()
+
+            assert self._wait_for(items, arrived, lambda i: FLUSH in i, 1.5)
+            assert not release.is_set()  # the slow call is still in flight
+        finally:
+            release.set()
+            thread.join(timeout=5)
+
+        assert items.count(FLUSH) == 1
+        assert [type(i) for i in items] == [LLMResult, FlushPoint, LLMResult]
+
+    def test_fires_while_a_call_drains_after_an_abort(self):
+        release = threading.Event()
+        slow_started = threading.Event()
+        stop_event = threading.Event()
+
+        def complete(request):
+            if "slow" in str(request):
+                slow_started.set()
+                release.wait(timeout=5)
+                return LLMResponse({"output_text": "ok"}, 0, 0)
+            slow_started.wait(timeout=5)
+            raise _Auth("denied")  # aborts the batch
+
+        executor = _executor(
+            FakeProvider(complete), max_workers=2, stop_event=stop_event
+        )
+        inputs = [
+            _make_input(row_id=UUID(int=1), prompt="abort"),
+            _make_input(row_id=UUID(int=2), prompt="slow"),
+            _make_input(row_id=UUID(int=3), prompt="never sent"),
+        ]
+        thread, items, arrived = self._stream(executor, inputs)
+        try:
+            assert self._wait_for(items, arrived, lambda i: len(i) == 1, 2)
+            time.sleep(0.2)  # the abort ends the main loop; the slow call drains
+            stop_event.set()
+
+            assert self._wait_for(items, arrived, lambda i: FLUSH in i, 1.5)
+            assert not release.is_set()
+        finally:
+            release.set()
+            thread.join(timeout=5)
+
+        assert items.count(FLUSH) == 1
+
+    def test_does_not_fire_unless_the_worker_is_stopping(self):
+        inputs = [_make_input(row_id=UUID(int=i)) for i in range(3)]
+
+        items = list(_executor(FakeProvider()).process_batch_iter(inputs))
+
+        assert FLUSH not in items
+
+    def test_process_batch_returns_only_row_outcomes(self):
+        stop_event = threading.Event()
+        stop_event.set()
+        inputs = [_make_input(row_id=UUID(int=i)) for i in range(3)]
+
+        outcomes = _executor(FakeProvider(), stop_event=stop_event).process_batch(
+            inputs
+        )
+
+        assert len(outcomes) == 3
+        assert not any(isinstance(o, FlushPoint) for o in outcomes)
+
+
 _OUTPUT_FORMAT = {
     "type": "json_schema",
     "name": "evaluation_result",
@@ -509,9 +626,29 @@ class TestThrottle:
         # The throttle on "mc:model-1" started the pause for "model-1".
         assert gate.on_throttle("model-1", call_started_at=gate.now()) is None
 
+    def test_model_paused_reports_the_models_pause(self):
+        gate = ThrottleGate(30.0, 30.0)
+        gate.on_throttle("model-1", call_started_at=gate.now())
+        executor = _executor(FakeProvider(), throttle_gate=gate)
+
+        assert executor.model_paused("model-1")
+        assert executor.model_paused("mc:model-1")
+        assert not executor.model_paused("model-2")
+
+    def test_a_paused_model_logs_its_deferrals_at_debug(self, caplog):
+        caplog.set_level(logging.DEBUG, logger="llm_worker.executor")
+        gate = ThrottleGate(30.0, 30.0)
+        gate.on_throttle("model-1", call_started_at=gate.now())
+
+        _executor(FakeProvider(), throttle_gate=gate).invoke(_make_input())
+
+        (record,) = [r for r in caplog.records if r.getMessage() == "row_deferred"]
+        assert record.levelno == logging.DEBUG
+        assert record.reason == "model_paused"
+
     def test_success_is_reported_to_the_gate(self, mocker):
         gate = mocker.Mock(spec=ThrottleGate)
-        gate.wait.return_value = True
+        gate.remaining_pause.return_value = 0.0
         gate.now.return_value = 5.0
         gate.max_pause = 0.0
 
@@ -519,12 +656,12 @@ class TestThrottle:
 
         gate.on_success.assert_called_once_with("model-1", 5.0)
 
-    def test_every_retry_attempt_waits_on_the_gate(self, mocker):
+    def test_every_retry_attempt_checks_the_gate(self, mocker):
         def always(*a):
             raise _Retryable("transient")
 
         gate = mocker.Mock(spec=ThrottleGate)
-        gate.wait.return_value = True
+        gate.remaining_pause.return_value = 0.0
         gate.now.return_value = 0.0
         gate.max_pause = 0.0
 
@@ -533,9 +670,29 @@ class TestThrottle:
         ).invoke(_make_input())
 
         assert result.status == "failed"
-        assert gate.wait.call_count == 3
+        assert gate.remaining_pause.call_count == 3
         # Only throttles are reported to the gate, not other errors.
         gate.on_throttle.assert_not_called()
+
+    def test_model_paused_between_retry_attempts_defers_the_row(self, mocker):
+        def always(*a):
+            raise _Retryable("transient")
+
+        gate = mocker.Mock(spec=ThrottleGate)
+        # Not paused for the first attempt, paused by the second.
+        gate.remaining_pause.side_effect = [0.0, 5.0]
+        gate.now.return_value = 0.0
+        gate.max_pause = 0.0
+        provider = FakeProvider(always)
+
+        result = _executor(
+            provider, retry_max_attempts=3, throttle_gate=gate
+        ).invoke(_make_input())
+
+        assert result == Deferred(
+            BATCH_1, ROW_1, "model-1", reason=DeferralReason.MODEL_PAUSED
+        )
+        assert provider.calls == 1
 
     def test_abort_wins_over_deferral(self):
         abort_event = threading.Event()
@@ -551,28 +708,16 @@ class TestThrottle:
         assert result.status == "failed"
         assert result.error == "Batch aborted"
 
-    def test_stopping_during_a_pause_defers_without_calling(self):
-        gate = ThrottleGate(30.0, 30.0)
-        gate.on_throttle("model-1", call_started_at=gate.now())
-        stop_event = _ObservedEvent()
-        provider = FakeProvider()
-        executor = _executor(provider, throttle_gate=gate, stop_event=stop_event)
-        results = []
-        worker = threading.Thread(
-            target=lambda: results.append(executor.invoke(_make_input())),
-            daemon=True,
-        )
-
-        worker.start()
-        # The row is in the pause's blocking wait, so the stop below wakes it.
-        assert stop_event.blocking.acquire(timeout=1)
+    def test_stopping_defers_without_calling(self):
+        stop_event = threading.Event()
         stop_event.set()
-        worker.join(timeout=1)
+        provider = FakeProvider()
 
-        assert not worker.is_alive()
-        assert results == [
-            Deferred(BATCH_1, ROW_1, "model-1", reason=DeferralReason.STOPPING)
-        ]
+        result = _executor(provider, stop_event=stop_event).invoke(_make_input())
+
+        assert result == Deferred(
+            BATCH_1, ROW_1, "model-1", reason=DeferralReason.STOPPING
+        )
         assert provider.calls == 0
 
     def test_stopping_cuts_a_retry_backoff_short(self):
@@ -601,9 +746,10 @@ class TestThrottle:
             raise _Auth("bad credentials")
 
         row_1, row_2 = UUID(int=1), UUID(int=2)
+        # Row 2 is for another model, so row 1's throttle doesn't pause it.
         inputs = [
             _make_input(row_id=row_1, prompt="first"),
-            _make_input(row_id=row_2, prompt="second"),
+            _make_input(row_id=row_2, prompt="second", model_id="model-2"),
         ]
 
         # One worker, so row 1 is deferred before row 2 aborts the batch.
@@ -619,14 +765,16 @@ class TestThrottle:
         assert by_row[row_2].status == "failed"
         assert by_row[row_2].error == "bad credentials"
 
-    def test_abort_during_a_pause_wakes_waiting_rows_without_a_call(self):
+    def test_abort_turns_paused_rows_into_aborted_results(self):
         gate = ThrottleGate(3.0, 3.0)
         gate.on_throttle("model-1", call_started_at=gate.now())
         called_models = []
 
         def auth_fail_on_model_2(request):
             called_models.append(request.model_id)
-            time.sleep(0.1)  # let the model-1 rows reach the pause first
+            # The model-1 rows are deferred before this auth failure aborts
+            # the batch.
+            time.sleep(0.1)
             raise _Auth("bad credentials")
 
         inputs = [
@@ -646,20 +794,6 @@ class TestThrottle:
         assert by_row[UUID(int=1)].error == "Batch aborted"
         assert by_row[UUID(int=2)].error == "Batch aborted"
         assert by_row[UUID(int=3)].error == "bad credentials"
-
-    def test_row_aborted_while_waiting_is_not_called(self):
-        gate = ThrottleGate(0.2, 0.2)
-        gate.on_throttle("model-1", call_started_at=gate.now())
-        abort_event = threading.Event()
-        threading.Timer(0.05, abort_event.set).start()
-        provider = FakeProvider()
-
-        result = _executor(provider, throttle_gate=gate).invoke(
-            _make_input(), abort_event=abort_event
-        )
-
-        assert result.error == "Batch aborted"
-        assert provider.calls == 0
 
     def test_throttled_deferral_carries_reason_and_error_code(self):
         def always(*a):
@@ -789,20 +923,6 @@ class TestThrottleRowAge:
         assert result.error == "bad request"
 
 
-class _ObservedEvent(threading.Event):
-    """An event that releases ``blocking`` each time a caller starts waiting on
-    it, so a test can set it knowing the caller is blocked, not about to
-    check it."""
-
-    def __init__(self):
-        super().__init__()
-        self.blocking = threading.Semaphore(0)
-
-    def wait(self, timeout=None):
-        self.blocking.release()
-        return super().wait(timeout)
-
-
 class _FakeClock:
     def __init__(self, now=1000.0):
         self.now = now
@@ -873,22 +993,65 @@ class TestThrottleRowAgeIsCurrent:
         assert result.status == "failed"
         assert result.error == "throttled and older than 600 seconds"
 
-    def test_old_row_waits_out_a_pause_and_gets_a_call(self):
-        gate = ThrottleGate(0.2, 0.2)
+    def test_old_row_defers_during_a_pause_then_gets_its_call_on_a_later_turn(self):
+        clock = _FakeClock()
+        gate = ThrottleGate(0.2, 0.2, clock=clock)
+        gate.on_throttle("model-1", call_started_at=clock())
+        provider = FakeProvider()
+        executor = _executor(provider, max_workers=1, throttle_gate=gate)
+
+        first = executor.invoke(_make_input(age_seconds=700))
+        clock.advance(0.25)
+        later = executor.invoke(_make_input(age_seconds=700))
+
+        assert first == Deferred(
+            BATCH_1, ROW_1, "model-1", reason=DeferralReason.MODEL_PAUSED
+        )
+        assert later.status == "complete"
+        assert provider.calls == 1
+
+    def test_old_row_is_deferred_not_failed_while_model_paused(self):
+        gate = ThrottleGate(60.0, 60.0)
         gate.on_throttle("model-1", call_started_at=gate.now())
         provider = FakeProvider()
         executor = _executor(provider, max_workers=1, throttle_gate=gate)
 
-        started = time.monotonic()
-        result = executor.invoke(_make_input(age_seconds=700))
+        # Far past the row-age limit, but a paused model never fails a row
+        # that hasn't had a call.
+        result = executor.invoke(_make_input(age_seconds=10_000))
 
-        assert result.status == "complete"
+        assert result == Deferred(
+            BATCH_1, ROW_1, "model-1", reason=DeferralReason.MODEL_PAUSED
+        )
+        assert provider.calls == 0
+
+    def test_paused_model_deferral_does_not_block(self):
+        gate = ThrottleGate(30.0, 30.0)
+        gate.on_throttle("model-1", call_started_at=gate.now())
+        provider = FakeProvider()
+        inputs = [
+            _make_input(row_id=UUID(int=i), model_id="model-1") for i in range(3)
+        ] + [_make_input(row_id=UUID(int=9), model_id="model-2")]
+
+        started = time.monotonic()
+        outcomes = _executor(
+            provider, max_workers=1, throttle_gate=gate
+        ).process_batch(inputs)
+
+        by_row = {o.row_id: o for o in outcomes}
+        assert time.monotonic() - started < 1
+        assert all(
+            by_row[UUID(int=i)].reason is DeferralReason.MODEL_PAUSED
+            for i in range(3)
+        )
+        # The one thread wasn't held by the paused rows, so model-2 ran.
+        assert by_row[UUID(int=9)].status == "complete"
         assert provider.calls == 1
-        assert time.monotonic() - started >= 0.15
 
     def test_old_row_throttled_after_its_pause_fails_after_one_call(self):
         gate = ThrottleGate(0.05, 0.05)
         gate.on_throttle("model-1", call_started_at=gate.now())
+        time.sleep(0.06)  # the pause is over by the time the row runs
         provider = FakeProvider(self._always_throttled)
         executor = _executor(provider, max_workers=1, throttle_gate=gate)
 
@@ -922,7 +1085,9 @@ class TestThrottleRowAgeIsCurrent:
 
         outcomes = executor.process_batch(inputs)
 
-        failed = [o for o in outcomes if o.status == "failed"]
+        failed = [
+            o for o in outcomes if isinstance(o, LLMResult) and o.status == "failed"
+        ]
         prompts = {o.row_id: f"p{o.row_id.int}" for o in outcomes}
         assert len(outcomes) == 100
         assert len(failed) == 1

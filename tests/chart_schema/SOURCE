@@ -1,0 +1,12 @@
+The files in this directory are copied unchanged from the public chart:
+
+  https://github.com/monte-carlo-data/helm-ao-data-platform
+  charts/ao-data-platform/sql/ at commit ccd89e201cd3949ac324b3864971ccec08a4f0db
+
+They are the schema and grants the worker's tables get in a real install.
+
+That commit is on the chart's main branch but in no release yet (v6.2.0 predates
+it). Its worker tables differ from v6.2.0's only in comments, so the tests match
+released installs. Re-pin to the first release that includes it.
+tests/test_chart_schema.py checks each file against MANIFEST.sha256. To update
+them, copy the files from a newer chart commit and change the commit above.
