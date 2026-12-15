@@ -278,6 +278,7 @@ class TestRequestIdInCallLog:
         (record,) = _llm_call_records(caplog)
         assert record.outcome == "success"
         assert record.request_id == "req_011"
+        assert not hasattr(record, "sdk_retry_attempts")
 
     def test_error_logs_the_status_error_request_id(self, backend, mocker, caplog):
         request = httpx.Request("POST", "https://anthropic.example.com")
@@ -297,6 +298,7 @@ class TestRequestIdInCallLog:
         (record,) = _llm_call_records(caplog)
         assert record.outcome == "error"
         assert record.request_id == "req_022"
+        assert not hasattr(record, "sdk_retry_attempts")
 
 
 class TestErrorCode:

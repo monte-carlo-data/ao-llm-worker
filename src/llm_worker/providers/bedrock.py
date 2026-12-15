@@ -77,7 +77,6 @@ _PROFILE_ARN_ERROR_CODES = {"ResourceNotFoundException"}
 _PROFILE_ARN_COOLDOWN_SECONDS = 300
 
 # botocore's default read timeout is 60s, and thinking makes replies longer.
-# botocore keeps its own retries, which absorb throttling inside each executor attempt.
 BEDROCK_READ_TIMEOUT_SECONDS = 120
 
 
@@ -114,6 +113,12 @@ class BedrockProvider(LLMProvider):
             region_name=config.region,
             config=Config(
                 read_timeout=BEDROCK_READ_TIMEOUT_SECONDS,
+                # Set here, so botocore's AWS_MAX_ATTEMPTS and AWS_RETRY_MODE
+                # don't apply.
+                retries={
+                    "mode": "legacy",
+                    "total_max_attempts": config.max_attempts,
+                },
                 # One connection per worker thread; botocore's default is 10.
                 max_pool_connections=max_pool_connections,
             ),
@@ -202,6 +207,16 @@ class BedrockProvider(LLMProvider):
             return _request_id(exc.response)
         return None
 
+    def response_retry_attempts(self, raw_response: object) -> int | None:
+        if isinstance(raw_response, dict):
+            return _retry_attempts(raw_response)
+        return None
+
+    def error_retry_attempts(self, exc: BaseException) -> int | None:
+        if isinstance(exc, ClientError):
+            return _retry_attempts(exc.response)
+        return None
+
     def error_code(self, exc: BaseException) -> str:
         if isinstance(exc, ClientError):
             code = _error_code(exc)
@@ -212,6 +227,13 @@ class BedrockProvider(LLMProvider):
 
 def _request_id(response) -> str | None:
     return response.get("ResponseMetadata", {}).get("RequestId") or None
+
+
+def _retry_attempts(response) -> int | None:
+    # botocore counts the retries it made inside the call: 0 when the first
+    # attempt answered.
+    attempts = response.get("ResponseMetadata", {}).get("RetryAttempts")
+    return attempts if isinstance(attempts, int) else None
 
 
 def _is_temperature_rejection(exc: ClientError) -> bool:

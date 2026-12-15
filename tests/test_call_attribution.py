@@ -35,11 +35,18 @@ ROWS = {
 }
 
 
+# How many retries botocore reports it made inside a failed call.
+ERROR_RETRY_ATTEMPTS = 4
+
+
 def _client_error(code: str, message: str, request_id: str) -> ClientError:
     return ClientError(
         {
             "Error": {"Code": code, "Message": message},
-            "ResponseMetadata": {"RequestId": request_id},
+            "ResponseMetadata": {
+                "RequestId": request_id,
+                "RetryAttempts": ERROR_RETRY_ATTEMPTS,
+            },
         },
         "Converse",
     )
@@ -78,7 +85,7 @@ class _FakeBedrock:
             "output": {"message": {"content": [{"text": "ok"}]}},
             "stopReason": "end_turn",
             "usage": {"inputTokens": 1, "outputTokens": 1},
-            "ResponseMetadata": {"RequestId": request_id},
+            "ResponseMetadata": {"RequestId": request_id, "RetryAttempts": 0},
         }
 
 
@@ -126,6 +133,9 @@ def test_every_call_is_attributed_to_its_own_row(
         # One line per backend call, with the request id that call returned.
         assert [r.request_id for r in records] == backend.request_ids[prompt]
         for record in records:
+            assert record.sdk_retry_attempts == (
+                0 if record.outcome == "success" else ERROR_RETRY_ATTEMPTS
+            )
             assert record.database == DATABASE
             assert record.batch_id == str(BATCH)
             assert record.model_id == model_id
