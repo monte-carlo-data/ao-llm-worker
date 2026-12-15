@@ -79,7 +79,9 @@ tenant carries `database`.
   last attempt's `request_id`, and its `duration_ms` spans every attempt.
   Fields: `database`, `batch_id`, `row_id`, `model_id`, `resolved_model` (only
   when an inference profile ARN was used), `request_id`, `outcome` (`success` or
-  `error`), `error_code` (on error), `temperature_sent` and `duration_ms`.
+  `error`), `error_code` (on error), `sdk_retry_attempts` (on Bedrock: how many
+  times botocore retried inside the call, 0 when the first attempt answered),
+  `temperature_sent` and `duration_ms`.
 - **Content-free.** Logs never contain exception messages, prompts or responses.
   They carry the error type, the provider's error code and the ClickHouse code.
   The full error text goes only to `llm_results.error`.

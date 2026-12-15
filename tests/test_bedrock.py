@@ -573,6 +573,43 @@ class TestRequestId:
         assert provider.error_request_id(ValueError("bad")) is None
 
 
+class TestRetryAttempts:
+    def test_from_a_response(self, mocker):
+        response = {**_text_response(), "ResponseMetadata": {"RetryAttempts": 2}}
+
+        assert _provider(mocker.Mock()).response_retry_attempts(response) == 2
+
+    def test_zero_when_the_first_attempt_answered(self, mocker):
+        response = {**_text_response(), "ResponseMetadata": {"RetryAttempts": 0}}
+
+        assert _provider(mocker.Mock()).response_retry_attempts(response) == 0
+
+    def test_none_when_the_response_has_none(self, mocker):
+        provider = _provider(mocker.Mock())
+
+        assert provider.response_retry_attempts(_text_response()) is None
+        assert provider.response_retry_attempts(mocker.Mock()) is None
+
+    def test_from_a_client_error(self, mocker):
+        error = ClientError(
+            {
+                "Error": {"Code": "ThrottlingException", "Message": "slow down"},
+                "ResponseMetadata": {"RetryAttempts": 4},
+            },
+            "Converse",
+        )
+
+        assert _provider(mocker.Mock()).error_retry_attempts(error) == 4
+
+    def test_none_for_an_error_without_one(self, mocker):
+        provider = _provider(mocker.Mock())
+
+        assert (
+            provider.error_retry_attempts(_client_error("ThrottlingException")) is None
+        )
+        assert provider.error_retry_attempts(ValueError("bad")) is None
+
+
 class TestErrorCode:
     def test_client_error_uses_botocore_code(self, mocker):
         provider = _provider(mocker.Mock())
