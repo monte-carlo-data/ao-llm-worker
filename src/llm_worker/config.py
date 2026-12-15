@@ -15,8 +15,7 @@ DEFAULT_THROTTLE_MAX_ROW_AGE_SECONDS = 600
 # How long past a batch's deadline the worker waits before closing it out. Readers
 # can poll a little past the wait they record.
 DEFAULT_DEADLINE_GRACE_SECONDS = 120
-# Attempts botocore makes for one Bedrock call, the first included: botocore's own
-# default in its legacy retry mode, which retries throttles too.
+# botocore's own default in its legacy retry mode, which retries throttles too.
 DEFAULT_BEDROCK_MAX_ATTEMPTS = 5
 
 

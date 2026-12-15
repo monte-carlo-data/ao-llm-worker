@@ -113,9 +113,8 @@ class BedrockProvider(LLMProvider):
             region_name=config.region,
             config=Config(
                 read_timeout=BEDROCK_READ_TIMEOUT_SECONDS,
-                # botocore retries throttles and transient errors inside each
-                # call, before the executor sees them. Set here, so botocore's
-                # AWS_MAX_ATTEMPTS and AWS_RETRY_MODE don't apply.
+                # Set here, so botocore's AWS_MAX_ATTEMPTS and AWS_RETRY_MODE
+                # don't apply.
                 retries={
                     "mode": "legacy",
                     "total_max_attempts": config.max_attempts,
