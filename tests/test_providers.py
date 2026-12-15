@@ -11,12 +11,26 @@ from llm_worker.providers.bedrock import BedrockProvider
 def test_load_provider_config_default_bedrock(monkeypatch):
     monkeypatch.delenv("AWS_REGION", raising=False)
     monkeypatch.delenv("BEDROCK_INFERENCE_PROFILES", raising=False)
+    monkeypatch.delenv("BEDROCK_MAX_ATTEMPTS", raising=False)
     cfg = load_provider_config("bedrock")
     assert isinstance(cfg, BedrockConfig)
     assert cfg.provider == "bedrock"
     assert cfg.cloud == "aws"
     assert cfg.region == "us-east-1"
     assert cfg.inference_profiles == {}
+    assert cfg.max_attempts == 5
+
+
+def test_bedrock_max_attempts_from_env(monkeypatch):
+    monkeypatch.setenv("BEDROCK_MAX_ATTEMPTS", "1")
+    assert load_provider_config("bedrock").max_attempts == 1
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "two"])
+def test_bedrock_max_attempts_rejects_invalid(monkeypatch, raw):
+    monkeypatch.setenv("BEDROCK_MAX_ATTEMPTS", raw)
+    with pytest.raises(ValueError, match="BEDROCK_MAX_ATTEMPTS"):
+        load_provider_config("bedrock")
 
 
 def test_bedrock_region_from_env(monkeypatch):

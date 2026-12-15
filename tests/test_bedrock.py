@@ -775,15 +775,24 @@ class TestRequestProfiles:
         assert output["stop_reason"] == "content_filtered"
 
 
-def test_client_waits_120_seconds_and_keeps_botocore_retries(mocker):
+def test_client_waits_120_seconds_and_keeps_botocore_default_retries(mocker):
     boto_client = mocker.patch("llm_worker.providers.bedrock.boto3.client")
 
     BedrockProvider(BedrockConfig(region="us-east-1", inference_profiles={}))
 
     config = boto_client.call_args.kwargs["config"]
     assert config.read_timeout >= 120
-    # botocore's retries absorb throttling for every Bedrock model.
-    assert config.retries is None
+    # botocore's own default: legacy mode, 5 attempts.
+    assert config.retries == {"mode": "legacy", "total_max_attempts": 5}
+
+
+def test_client_makes_the_configured_attempts(mocker):
+    boto_client = mocker.patch("llm_worker.providers.bedrock.boto3.client")
+
+    BedrockProvider(BedrockConfig(region="us-east-1", max_attempts=1))
+
+    config = boto_client.call_args.kwargs["config"]
+    assert config.retries == {"mode": "legacy", "total_max_attempts": 1}
 
 
 def test_client_pool_matches_max_pool_connections(mocker):

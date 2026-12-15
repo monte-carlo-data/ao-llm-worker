@@ -77,7 +77,6 @@ _PROFILE_ARN_ERROR_CODES = {"ResourceNotFoundException"}
 _PROFILE_ARN_COOLDOWN_SECONDS = 300
 
 # botocore's default read timeout is 60s, and thinking makes replies longer.
-# botocore keeps its own retries, which absorb throttling inside each executor attempt.
 BEDROCK_READ_TIMEOUT_SECONDS = 120
 
 
@@ -114,6 +113,13 @@ class BedrockProvider(LLMProvider):
             region_name=config.region,
             config=Config(
                 read_timeout=BEDROCK_READ_TIMEOUT_SECONDS,
+                # botocore retries throttles and transient errors inside each
+                # call, before the executor sees them. Set here, so botocore's
+                # AWS_MAX_ATTEMPTS and AWS_RETRY_MODE don't apply.
+                retries={
+                    "mode": "legacy",
+                    "total_max_attempts": config.max_attempts,
+                },
                 # One connection per worker thread; botocore's default is 10.
                 max_pool_connections=max_pool_connections,
             ),

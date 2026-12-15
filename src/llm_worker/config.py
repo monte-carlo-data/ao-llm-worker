@@ -15,6 +15,9 @@ DEFAULT_THROTTLE_MAX_ROW_AGE_SECONDS = 600
 # How long past a batch's deadline the worker waits before closing it out. Readers
 # can poll a little past the wait they record.
 DEFAULT_DEADLINE_GRACE_SECONDS = 120
+# Attempts botocore makes for one Bedrock call, the first included: botocore's own
+# default in its legacy retry mode, which retries throttles too.
+DEFAULT_BEDROCK_MAX_ATTEMPTS = 5
 
 
 @dataclass(frozen=True)
@@ -41,6 +44,9 @@ class BedrockConfig:
     # because inference profiles are AWS's own per-call cost-attribution handle;
     # Vertex/Foundry attribute spend by GCP project / Azure resource instead.
     inference_profiles: dict[str, str] = field(default_factory=dict)
+    # Attempts botocore makes for one call, the first included. Its retries happen
+    # inside the call, before the executor sees a throttle or an error.
+    max_attempts: int = DEFAULT_BEDROCK_MAX_ATTEMPTS
 
 
 @dataclass(frozen=True)
@@ -156,6 +162,9 @@ def load_bedrock_config() -> BedrockConfig:
     return BedrockConfig(
         region=os.environ.get("AWS_REGION", "us-east-1"),
         inference_profiles=inference_profiles,
+        max_attempts=_parse_env_int(
+            "BEDROCK_MAX_ATTEMPTS", str(DEFAULT_BEDROCK_MAX_ATTEMPTS)
+        ),
     )
 
 

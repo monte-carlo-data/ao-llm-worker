@@ -137,9 +137,13 @@ they apply. Only API errors fail a row. On Bedrock, a refusal arrives as
 `stopReason: content_filtered`; the worker asks for Claude's `stop_details` to
 record it as a refusal with its category.
 
-The Bedrock client waits up to 120 seconds for a reply and keeps botocore's
-default retries, which absorb short throttles before the worker sees them. Its
-connection pool holds `MAX_WORKERS` connections, one per worker thread.
+The Bedrock client waits up to 120 seconds for a reply and makes up to
+`BEDROCK_MAX_ATTEMPTS` attempts per call (5 by default, botocore's own default).
+botocore retries throttles and transient errors inside the call, so a short
+throttle is absorbed before the worker sees it. The worker sets botocore's retry
+mode and attempts itself, so botocore's `AWS_MAX_ATTEMPTS` and `AWS_RETRY_MODE`
+don't apply. Its connection pool holds `MAX_WORKERS` connections, one per worker
+thread.
 
 On the `bedrock` provider, a `converse()` call resolves through a
 cost-attribution inference profile ARN when `BEDROCK_INFERENCE_PROFILES` maps
@@ -231,11 +235,11 @@ stay `pending` for the next worker.
 As a rough bound, each in-flight call can take the client timeout (120 seconds
 on Bedrock; `LLM_REQUEST_TIMEOUT_SECONDS` on Vertex and Foundry) on each of the
 SDK's own attempts, plus a few seconds of backoff between attempts: botocore
-makes 5 attempts by default, and the Anthropic SDK retries twice. Size the
-termination grace period with that in mind. Once the worker is stopping, it
-writes the results it already holds within about a second, then each result as
-its call returns. So a kill while slow calls drain loses only those calls. The
-next worker processes them again.
+makes `BEDROCK_MAX_ATTEMPTS` attempts (5 by default), and the Anthropic SDK
+retries twice. Size the termination grace period with that in mind. Once the
+worker is stopping, it writes the results it already holds within about a
+second, then each result as its call returns. So a kill while slow calls drain
+loses only those calls. The next worker processes them again.
 
 ## Quick start
 
@@ -336,6 +340,7 @@ Provider-specific settings — only the selected provider's vars are read:
 | ---------------------------- | ----------- | ------------------------------------------------------------------------------ |
 | `AWS_REGION`                  | `us-east-1` | AWS region for Bedrock                                                        |
 | `BEDROCK_INFERENCE_PROFILES` | `{}`        | JSON object mapping a model id to its application-inference-profile ARN, for cost attribution. Unmapped models invoke as-is. |
+| `BEDROCK_MAX_ATTEMPTS`       | `5`         | Attempts botocore makes per call, the first included. Its retries, throttles included, happen inside the call. |
 
 Map keys go through the same `mc:`/`provider:` prefix stripping as an invoked
 model id, so a key can be given either as the bare model id or with the
