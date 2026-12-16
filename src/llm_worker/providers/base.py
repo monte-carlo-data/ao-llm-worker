@@ -162,6 +162,12 @@ class LLMProvider(ABC):
         """The backend's id for a failed call, when ``exc`` carries one."""
         return None
 
+    def error_message(self, exc: BaseException) -> str | None:
+        """The backend's own message when ``exc`` is an error the backend returned,
+        otherwise None. It may echo the request or name the worker's
+        infrastructure, so it's never logged as is or stored unredacted."""
+        return None
+
     def _complete_with_temperature_fallback(
         self,
         model: str,

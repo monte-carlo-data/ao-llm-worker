@@ -27,7 +27,7 @@ from tenacity import (
 from llm_worker.call_context import CallContext, call_context
 from llm_worker.clickhouse import LLMInput, LLMResult
 from llm_worker.contract import ContractRequest, build_request, resolve_model_ref
-from llm_worker.errors import error_fields
+from llm_worker.errors import error_fields, redact_infrastructure
 from llm_worker.logging_setup import database_log_context
 from llm_worker.providers.base import ErrorDisposition, LLMProvider
 from llm_worker.throttle import ThrottleGate
@@ -129,6 +129,33 @@ class BatchExecutor:
         if exc is not None:
             fields["error_code"] = self._provider.error_code(exc)
         return fields
+
+    def _public_error(self, exc: BaseException, disposition: ErrorDisposition) -> str:
+        """The error stored on a failed row, which the tenant can read.
+
+        A fixed message for the kind of failure, the provider's error code and
+        request id. Only a request the provider rejected adds the provider's own
+        message, redacted: it's about the request, while an access error's or an
+        outage's message is about the worker's infrastructure.
+        """
+        code = self._provider.error_code(exc)
+        request_id = self._provider.error_request_id(exc)
+        message = self._provider.error_message(exc)
+        if disposition == ErrorDisposition.ABORT_BATCH:
+            text = f"Provider denied access ({code})"
+        elif disposition == ErrorDisposition.RETRY:
+            attempts = self._retry_max_attempts
+            text = f"Provider unavailable after {attempts} attempts ({code})"
+        elif message is None:
+            # Not an error the provider returned: ours, or the SDK's.
+            return f"Internal error ({type(exc).__name__})"
+        else:
+            text = f"Provider rejected the request ({code})"
+        if request_id:
+            text += f", request id {request_id}"
+        if disposition == ErrorDisposition.FAIL_ROW and message:
+            text += f": {redact_infrastructure(message)}"
+        return text
 
     def _interruptible_sleep(self, seconds: float) -> None:
         self._stop_event.wait(seconds)
@@ -379,6 +406,12 @@ class BatchExecutor:
                 return self._deferred(
                     input_row, DeferralReason.THROTTLED, self._provider.error_code(e)
                 )
+            log_fields = self._error_fields(e)
+            # An access error's message names the worker's own role and resources,
+            # never the request: logged whole, as the row can't carry it.
+            provider_message = self._provider.error_message(e)
+            if disposition == ErrorDisposition.ABORT_BATCH and provider_message:
+                log_fields["provider_message"] = provider_message
             if disposition == ErrorDisposition.ABORT_BATCH and abort_event:
                 logger.error(
                     "batch_aborted",
@@ -386,21 +419,21 @@ class BatchExecutor:
                         "row_id": str(input_row.row_id),
                         "batch_id": str(input_row.batch_id),
                         "model_id": input_row.model_id,
-                        **self._error_fields(e),
+                        **log_fields,
                     },
                 )
                 abort_event.set()
             else:
                 logger.error(
                     "row_failed",
-                    extra={"row_id": str(input_row.row_id), **self._error_fields(e)},
+                    extra={"row_id": str(input_row.row_id), **log_fields},
                 )
             return LLMResult(
                 batch_id=input_row.batch_id,
                 row_id=input_row.row_id,
                 response="",
                 status="failed",
-                error=str(e),
+                error=self._public_error(e, disposition),
             )
 
     def process_batch_iter(

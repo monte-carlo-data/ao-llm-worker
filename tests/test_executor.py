@@ -180,7 +180,7 @@ class TestInvoke:
         result = _executor(FakeProvider(boom)).invoke(_make_input())
 
         assert result.status == "failed"
-        assert "backend down" in result.error
+        assert result.error == "Internal error (_Fatal)"
 
 
 class TestRetry:
@@ -763,7 +763,7 @@ class TestThrottle:
         assert by_row[row_1].status == "failed"
         assert by_row[row_1].error == "Batch aborted"
         assert by_row[row_2].status == "failed"
-        assert by_row[row_2].error == "bad credentials"
+        assert by_row[row_2].error == "Provider denied access (_Auth)"
 
     def test_abort_turns_paused_rows_into_aborted_results(self):
         gate = ThrottleGate(3.0, 3.0)
@@ -793,7 +793,7 @@ class TestThrottle:
         assert called_models == ["model-2"]
         assert by_row[UUID(int=1)].error == "Batch aborted"
         assert by_row[UUID(int=2)].error == "Batch aborted"
-        assert by_row[UUID(int=3)].error == "bad credentials"
+        assert by_row[UUID(int=3)].error == "Provider denied access (_Auth)"
 
     def test_throttled_deferral_carries_reason_and_error_code(self):
         def always(*a):
@@ -848,7 +848,7 @@ class TestThrottle:
         # A row left behind by a stopping worker isn't written as aborted.
         assert isinstance(by_row[row_1], Deferred)
         assert by_row[row_1].reason is DeferralReason.STOPPING
-        assert by_row[row_2].error == "bad credentials"
+        assert by_row[row_2].error == "Provider denied access (_Auth)"
 
     def test_batch_yields_each_row_once_with_deferrals(self):
         def throttle_odd_rows(request):
@@ -920,7 +920,7 @@ class TestThrottleRowAge:
 
         result = executor.invoke(_make_input(age_seconds=10_000))
 
-        assert result.error == "bad request"
+        assert result.error == "Internal error (_Fatal)"
 
 
 class _FakeClock:

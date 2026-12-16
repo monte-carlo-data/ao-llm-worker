@@ -202,6 +202,11 @@ class BedrockProvider(LLMProvider):
             return _request_id(exc.response)
         return None
 
+    def error_message(self, exc: BaseException) -> str | None:
+        if isinstance(exc, ClientError):
+            return str(exc.response.get("Error", {}).get("Message", ""))
+        return None
+
     def error_code(self, exc: BaseException) -> str:
         if isinstance(exc, ClientError):
             code = _error_code(exc)
