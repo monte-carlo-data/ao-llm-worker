@@ -14,6 +14,7 @@ removes those before it's stored.
 """
 
 import re
+from collections.abc import Iterable
 
 from clickhouse_connect.driver.exceptions import ClickHouseError, OperationalError
 
@@ -33,6 +34,12 @@ _REDACTIONS = (
             re.I,
         ),
         "<host>",
+    ),
+    (re.compile(r"[\w.+-]+@[\w.-]+\.gserviceaccount\.com", re.I), "<service-account>"),
+    # A GCP project number named as such; one in a path is caught below.
+    (
+        re.compile(r"(\bproject(?:[ _-]?(?:number|id))?[\s:=`'\"]+)\d{6,}", re.I),
+        r"\1<redacted>",
     ),
     # GCP project and Azure resource ids.
     (
@@ -94,9 +101,15 @@ def error_fields(exc: BaseException | None) -> dict[str, str | int]:
     return fields
 
 
-def redact_infrastructure(message: str) -> str:
+def redact_infrastructure(message: str, names: Iterable[str] = ()) -> str:
     """``message`` without the worker's infrastructure details, truncated to
-    :data:`MAX_PUBLIC_MESSAGE_LENGTH`."""
+    :data:`MAX_PUBLIC_MESSAGE_LENGTH`.
+
+    ``names`` are identifiers from the worker's config, such as its GCP project or
+    Azure resource, removed wherever they appear, in any case.
+    """
+    for name in sorted(filter(None, names), key=len, reverse=True):
+        message = re.sub(re.escape(name), "<redacted>", message, flags=re.I)
     for pattern, replacement in _REDACTIONS:
         message = pattern.sub(replacement, message)
     if len(message) > MAX_PUBLIC_MESSAGE_LENGTH:

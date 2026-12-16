@@ -26,6 +26,7 @@ from botocore.exceptions import (
     ConnectionClosedError,
     ConnectTimeoutError,
     EndpointConnectionError,
+    ParamValidationError,
     ReadTimeoutError,
 )
 
@@ -205,6 +206,9 @@ class BedrockProvider(LLMProvider):
     def error_message(self, exc: BaseException) -> str | None:
         if isinstance(exc, ClientError):
             return str(exc.response.get("Error", {}).get("Message", ""))
+        # botocore checks the request against Bedrock's schema before sending it.
+        if isinstance(exc, ParamValidationError):
+            return str(exc)
         return None
 
     def error_code(self, exc: BaseException) -> str:

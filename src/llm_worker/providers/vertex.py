@@ -25,3 +25,4 @@ class VertexProvider(AnthropicMessagesProvider):
                 timeout=config.timeout,
             )
         )
+        self.infrastructure_names = (config.project,)

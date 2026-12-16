@@ -154,7 +154,10 @@ class BatchExecutor:
         if request_id:
             text += f", request id {request_id}"
         if disposition == ErrorDisposition.FAIL_ROW and message:
-            text += f": {redact_infrastructure(message)}"
+            redacted = redact_infrastructure(
+                message, self._provider.infrastructure_names
+            )
+            text += f": {redacted}"
         return text
 
     def _interruptible_sleep(self, seconds: float) -> None:

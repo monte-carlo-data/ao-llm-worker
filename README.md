@@ -197,12 +197,14 @@ kind of failure, the provider's error code and, when there is one, its request i
 |---|---|
 | Access denied (401, 403, `AccessDeniedException`) | `Provider denied access (AccessDeniedException), request id …` |
 | Transient error after `RETRY_MAX_ATTEMPTS` | `Provider unavailable after 5 attempts (ReadTimeoutError)` |
-| Request rejected (400, 404, `ValidationException`) | `Provider rejected the request (ValidationException), request id …: <message>` |
+| Request rejected (400, 404, `ValidationException`, botocore's `ParamValidationError`) | `Provider rejected the request (ValidationException), request id …: <message>` |
 | Any other exception | `Internal error (KeyError)` |
 
 Only a rejected request adds the provider's message, because it describes the
-request. Infrastructure details are removed from it and it's cut to 500
-characters. The worker's own messages, for invalid params, an aborted batch or a
+request. Infrastructure details are removed from it: ARNs, account IDs, URLs,
+cloud hosts, service-account emails, project numbers, resource paths, and the
+configured Vertex project or Foundry resource wherever it appears. It's then cut
+to 500 characters. The worker's own messages, for invalid params, an aborted batch or a
 row too old to defer, are stored as they are.
 
 The worker logs `llm_throttle_pause` when a model pauses and `row_deferred` for

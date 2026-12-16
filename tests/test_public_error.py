@@ -14,15 +14,17 @@ from uuid import UUID
 import anthropic
 import httpx
 import pytest
-from botocore.exceptions import ClientError, ReadTimeoutError
+from botocore.exceptions import ClientError, ParamValidationError, ReadTimeoutError
 
 from llm_worker.clickhouse import LLMInput
-from llm_worker.config import BedrockConfig
+from llm_worker.config import BedrockConfig, FoundryConfig, VertexConfig
 from llm_worker.errors import redact_infrastructure
 from llm_worker.executor import BatchExecutor
 from llm_worker.providers.anthropic_messages import AnthropicMessagesProvider
 from llm_worker.providers.base import ErrorDisposition, LLMProvider, LLMResponse
 from llm_worker.providers.bedrock import BedrockProvider
+from llm_worker.providers.foundry import FoundryProvider
+from llm_worker.providers.vertex import VertexProvider
 from llm_worker.throttle import ThrottleGate
 
 ACCOUNT_ID = "111122223333"
@@ -35,6 +37,7 @@ PROFILE_ARN = (
     f"arn:aws:bedrock:us-east-1:{ACCOUNT_ID}:application-inference-profile/abc123"
 )
 GCP_PROJECT = "acme-prod-llm"
+AZURE_RESOURCE = "acme-ai"
 
 
 def _row(row: int = 1) -> LLMInput:
@@ -124,6 +127,29 @@ class TestRedactInfrastructure:
         assert "acme-rg" not in redacted
         assert "acme-ai" not in redacted
 
+    def test_removes_configured_names(self) -> None:
+        redacted = redact_infrastructure(
+            f"Project {GCP_PROJECT.upper()} is not allowed in {AZURE_RESOURCE}",
+            names=(GCP_PROJECT, AZURE_RESOURCE, ""),
+        )
+
+        assert redacted == "Project <redacted> is not allowed in <redacted>"
+
+    def test_removes_service_account_emails(self) -> None:
+        redacted = redact_infrastructure(
+            "sa worker@acme-prod-llm.iam.gserviceaccount.com denied"
+        )
+
+        assert "acme" not in redacted
+        assert "worker@" not in redacted
+
+    @pytest.mark.parametrize(
+        "message",
+        ["project_number: 123456789", "project 123456789", "Project ID '123456789'"],
+    )
+    def test_removes_a_project_number(self, message: str) -> None:
+        assert "123456789" not in redact_infrastructure(message)
+
     def test_keeps_an_ordinary_validation_message(self) -> None:
         message = "prompt is too long: 210000 tokens > 200000 maximum"
 
@@ -195,6 +221,20 @@ class TestBedrock:
             result.error == "Provider unavailable after 2 attempts (ReadTimeoutError)"
         )
 
+    def test_client_side_validation_reaches_the_tenant(self, mocker) -> None:
+        error = ParamValidationError(
+            report="Invalid value for parameter inferenceConfig.maxTokens, value: 0, "
+            "valid range: 1-inf"
+        )
+
+        result = _executor(_bedrock(mocker, error)).invoke(_row())
+
+        assert result.error == (
+            "Provider rejected the request (ParamValidationError): Parameter "
+            "validation failed:\nInvalid value for parameter "
+            "inferenceConfig.maxTokens, value: 0, valid range: 1-inf"
+        )
+
 
 class TestAnthropicMessages:
     def test_permission_denied_keeps_no_project(self, mocker) -> None:
@@ -256,6 +296,56 @@ class TestAnthropicMessages:
         assert GCP_PROJECT not in result.error
 
 
+class TestConfiguredNames:
+    def test_vertex_removes_its_project(self, mocker) -> None:
+        body = [
+            {
+                "error": {
+                    "code": 400,
+                    "message": f"Project {GCP_PROJECT} is not allowed to use "
+                    "Publisher Model claude-x",
+                    "status": "FAILED_PRECONDITION",
+                }
+            }
+        ]
+        client = mocker.Mock()
+        client.messages.create.side_effect = _status_error(
+            anthropic.BadRequestError, 400, body
+        )
+        provider = VertexProvider(
+            VertexConfig(project=GCP_PROJECT, region="us-east5"), client=client
+        )
+
+        result = _executor(provider).invoke(_row())
+
+        assert result.error == (
+            "Provider rejected the request (BadRequestError): Project <redacted> "
+            "is not allowed to use Publisher Model claude-x"
+        )
+
+    def test_foundry_removes_its_resource(self, mocker) -> None:
+        body = {
+            "error": {
+                "code": "DeploymentNotFound",
+                "message": f"Deployment claude-x not found in resource {AZURE_RESOURCE}",
+            }
+        }
+        client = mocker.Mock()
+        client.messages.create.side_effect = _status_error(
+            anthropic.NotFoundError, 404, body
+        )
+        provider = FoundryProvider(
+            FoundryConfig(resource=AZURE_RESOURCE), client=client
+        )
+
+        result = _executor(provider).invoke(_row())
+
+        assert AZURE_RESOURCE not in result.error
+        assert result.error.endswith(
+            "Deployment claude-x not found in resource <redacted>"
+        )
+
+
 class _Unexpected(LLMProvider):
     def complete(self, request) -> LLMResponse:
         raise KeyError(f"usage {SESSION_ARN}")
@@ -301,3 +391,33 @@ class TestAuthMessageIsLogged:
 
         (record,) = [r for r in caplog.records if r.getMessage() == "row_failed"]
         assert not hasattr(record, "provider_message")
+
+    def test_anthropic_access_error_logs_the_provider_message(
+        self, mocker, caplog
+    ) -> None:
+        body = {
+            "type": "error",
+            "error": {
+                "type": "permission_error",
+                "message": f"Permission denied on projects/{GCP_PROJECT}",
+            },
+        }
+        error = _status_error(anthropic.PermissionDeniedError, 403, body)
+        caplog.set_level(logging.ERROR)
+
+        list(_executor(_anthropic(mocker, error)).process_batch_iter([_row()]))
+
+        (record,) = [r for r in caplog.records if r.getMessage() == "batch_aborted"]
+        assert record.provider_message == f"Permission denied on projects/{GCP_PROJECT}"
+
+    def test_anthropic_rejected_request_logs_no_message(self, mocker, caplog) -> None:
+        body = {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "echoes the prompt"},
+        }
+        error = _status_error(anthropic.BadRequestError, 400, body)
+        caplog.set_level(logging.DEBUG)
+
+        _executor(_anthropic(mocker, error)).invoke(_row())
+
+        assert all("echoes the prompt" not in str(r.__dict__) for r in caplog.records)
