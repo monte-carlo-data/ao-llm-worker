@@ -15,8 +15,10 @@ DEFAULT_THROTTLE_MAX_ROW_AGE_SECONDS = 600
 # How long past a batch's deadline the worker waits before closing it out. Readers
 # can poll a little past the wait they record.
 DEFAULT_DEADLINE_GRACE_SECONDS = 120
-# botocore's own default in its legacy retry mode, which retries throttles too.
-DEFAULT_BEDROCK_MAX_ATTEMPTS = 5
+# One attempt, so a throttle reaches the executor's per-model pause at once
+# instead of after botocore's retries. The executor retries other transient
+# errors itself (RETRY_MAX_ATTEMPTS).
+DEFAULT_BEDROCK_MAX_ATTEMPTS = 1
 
 
 @dataclass(frozen=True)

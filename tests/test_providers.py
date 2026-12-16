@@ -18,12 +18,12 @@ def test_load_provider_config_default_bedrock(monkeypatch):
     assert cfg.cloud == "aws"
     assert cfg.region == "us-east-1"
     assert cfg.inference_profiles == {}
-    assert cfg.max_attempts == 5
+    assert cfg.max_attempts == 1
 
 
 def test_bedrock_max_attempts_from_env(monkeypatch):
-    monkeypatch.setenv("BEDROCK_MAX_ATTEMPTS", "1")
-    assert load_provider_config("bedrock").max_attempts == 1
+    monkeypatch.setenv("BEDROCK_MAX_ATTEMPTS", "5")
+    assert load_provider_config("bedrock").max_attempts == 5
 
 
 @pytest.mark.parametrize("raw", ["0", "-1", "two"])

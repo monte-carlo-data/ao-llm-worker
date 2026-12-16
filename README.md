@@ -138,12 +138,13 @@ they apply. Only API errors fail a row. On Bedrock, a refusal arrives as
 `stopReason: content_filtered`; the worker asks for Claude's `stop_details` to
 record it as a refusal with its category.
 
-The Bedrock client waits up to 120 seconds for a reply and makes up to
-`BEDROCK_MAX_ATTEMPTS` attempts per call (5 by default, botocore's own default).
-botocore retries throttles and transient errors inside the call, so a short
-throttle is absorbed before the worker sees it. The worker sets botocore's retry
-mode and attempts itself, so botocore's `AWS_MAX_ATTEMPTS` and `AWS_RETRY_MODE`
-don't apply. Its connection pool holds `MAX_WORKERS` connections, one per worker
+The Bedrock client waits up to 120 seconds for a reply and makes
+`BEDROCK_MAX_ATTEMPTS` attempts per call (1 by default). With one attempt, a
+throttle reaches the worker's per-model pause at once (see
+[Throttling](#throttling)), and the worker retries other transient errors itself.
+With more, botocore retries throttles and transient errors inside the call
+first. The worker sets botocore's retry mode and attempts itself, so botocore's
+`AWS_MAX_ATTEMPTS` and `AWS_RETRY_MODE` don't apply. Its connection pool holds `MAX_WORKERS` connections, one per worker
 thread.
 
 On the `bedrock` provider, a `converse()` call resolves through a
@@ -157,6 +158,13 @@ and the ARN is skipped for 300 seconds before being tried again.
 A throttled call doesn't fail its row. Throttles are Bedrock's
 `ThrottlingException` and, on Vertex and Foundry, 429 (rate limit) and 529
 (overloaded).
+
+By default the client makes one attempt per call, so a throttle reaches the
+worker as soon as the provider sends it. An SDK that retried the throttle itself
+would hold the worker on that batch through its backoffs, and batches for other
+models would wait behind it. The cost is that one throttled model drains its own
+backlog more slowly: the pause below leaves part of the quota unused, where the
+SDK's short backoffs would spend it. To trade back, raise `BEDROCK_MAX_ATTEMPTS`.
 
 - **The row is deferred.** No result is written, so the batch stays `pending`
   and a later pass fetches the row again. A throttle doesn't use up the row's
@@ -236,7 +244,7 @@ stay `pending` for the next worker.
 As a rough bound, each in-flight call can take the client timeout (120 seconds
 on Bedrock; `LLM_REQUEST_TIMEOUT_SECONDS` on Vertex and Foundry) on each of the
 SDK's own attempts, plus a few seconds of backoff between attempts: botocore
-makes `BEDROCK_MAX_ATTEMPTS` attempts (5 by default), and the Anthropic SDK
+makes `BEDROCK_MAX_ATTEMPTS` attempts (1 by default), and the Anthropic SDK
 retries twice. Size the termination grace period with that in mind. Once the
 worker is stopping, it writes the results it already holds within about a
 second, then each result as its call returns. So a kill while slow calls drain
@@ -341,7 +349,7 @@ Provider-specific settings — only the selected provider's vars are read:
 | ---------------------------- | ----------- | ------------------------------------------------------------------------------ |
 | `AWS_REGION`                  | `us-east-1` | AWS region for Bedrock                                                        |
 | `BEDROCK_INFERENCE_PROFILES` | `{}`        | JSON object mapping a model id to its application-inference-profile ARN, for cost attribution. Unmapped models invoke as-is. |
-| `BEDROCK_MAX_ATTEMPTS`       | `5`         | Attempts botocore makes per call, the first included. Its retries, throttles included, happen inside the call. |
+| `BEDROCK_MAX_ATTEMPTS`       | `1`         | Attempts botocore makes per call, the first included. Its retries, throttles included, happen inside the call; see [Throttling](#throttling). |
 
 Map keys go through the same `mc:`/`provider:` prefix stripping as an invoked
 model id, so a key can be given either as the bare model id or with the
