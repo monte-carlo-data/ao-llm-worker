@@ -130,6 +130,10 @@ class LLMProvider(ABC):
     # monolith offers a model whose request needs one only when it's listed.
     capabilities: tuple[str, ...] = ()
 
+    # Identifiers from the provider's config, such as a GCP project, removed from
+    # any provider message the tenant can read.
+    infrastructure_names: tuple[str, ...] = ()
+
     def __init__(self) -> None:
         # Resolved model refs learned to reject a custom temperature. Per-model,
         # not process-wide: a single provider instance serves many models (it
@@ -160,6 +164,12 @@ class LLMProvider(ABC):
 
     def error_request_id(self, exc: BaseException) -> str | None:
         """The backend's id for a failed call, when ``exc`` carries one."""
+        return None
+
+    def error_message(self, exc: BaseException) -> str | None:
+        """The backend's own message when ``exc`` is an error the backend returned,
+        otherwise None. It may echo the request or name the worker's
+        infrastructure, so it's never logged as is or stored unredacted."""
         return None
 
     def _complete_with_temperature_fallback(

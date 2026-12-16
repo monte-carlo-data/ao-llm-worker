@@ -80,9 +80,11 @@ tenant carries `database`.
   Fields: `database`, `batch_id`, `row_id`, `model_id`, `resolved_model` (only
   when an inference profile ARN was used), `request_id`, `outcome` (`success` or
   `error`), `error_code` (on error), `temperature_sent` and `duration_ms`.
-- **Content-free.** Logs never contain exception messages, prompts or responses.
-  They carry the error type, the provider's error code and the ClickHouse code.
-  The full error text goes only to `llm_results.error`.
+- **Content-free.** Logs never contain prompts or responses, and carry an
+  exception's type, the provider's error code and the ClickHouse code rather than
+  its message. The exception is a provider's access error (`batch_aborted`, or
+  `row_failed` outside a batch): its `provider_message` names the worker's own
+  role and resources, never the request, and is logged whole.
 - **`tenant_error`** -- an error in a tenant's turn. Fields: `database`,
   `batch_id`, `error_type`, `clickhouse_code` (when there is one), `transient`,
   `consecutive_failures` and `quarantined`. An error before any batch, such as
@@ -183,6 +185,27 @@ A throttled call doesn't fail its row. Throttles are Bedrock's
 Other transient errors, such as 5xx responses (including Vertex 503 and 504),
 timeouts and connection errors, are retried up to `RETRY_MAX_ATTEMPTS` and then
 fail the row.
+
+### Row errors
+
+A failed row's `llm_results.error` is readable by the tenant, so it never carries
+the worker's infrastructure: account IDs, role or inference-profile ARNs,
+endpoints, or cloud project and resource paths. It holds a fixed message for the
+kind of failure, the provider's error code and, when there is one, its request id:
+
+| Failure | `error` |
+|---|---|
+| Access denied (401, 403, `AccessDeniedException`) | `Provider denied access (AccessDeniedException), request id …` |
+| Transient error after `RETRY_MAX_ATTEMPTS` | `Provider unavailable after 5 attempts (ReadTimeoutError)` |
+| Request rejected (400, 404, `ValidationException`, botocore's `ParamValidationError`) | `Provider rejected the request (ValidationException), request id …: <message>` |
+| Any other exception | `Internal error (KeyError)` |
+
+Only a rejected request adds the provider's message, because it describes the
+request. Infrastructure details are removed from it: ARNs, account IDs, URLs,
+cloud hosts, service-account emails, project numbers, resource paths, and the
+configured Vertex project or Foundry resource wherever it appears. It's then cut
+to 500 characters. The worker's own messages, for invalid params, an aborted batch or a
+row too old to defer, are stored as they are.
 
 The worker logs `llm_throttle_pause` when a model pauses and `row_deferred` for
 each deferred row. A turn that deferred rows logs `batch_deferred` instead of

@@ -2,7 +2,8 @@
 
 A provider or ClickHouse error message can echo prompt text, model output, or
 SQL with row data. Each test raises an error whose message holds a marker string
-and checks the marker is absent from every formatted log line.
+and checks the marker is absent from every formatted log line. A provider's access
+error is the one exception, covered in ``test_public_error``.
 """
 
 import logging
@@ -115,10 +116,25 @@ class TestExecutorLogs:
     def test_failed_row(self, logged: Callable[[], str]) -> None:
         result = _executor(_Provider(_Failure(MARKER))).invoke(_row())
 
-        # The tenant's own results table keeps the full text.
-        assert MARKER in result.error
+        assert result.error == "Internal error (_Failure)"
         assert "row_failed" in logged()
         assert '"error_type": "_Failure"' in logged()
+        assert MARKER not in logged()
+
+    def test_rejected_request(self, logged: Callable[[], str]) -> None:
+        client = MagicMock()
+        client.converse.side_effect = ClientError(
+            {"Error": {"Code": "ValidationException", "Message": MARKER}},
+            "Converse",
+        )
+        provider = BedrockProvider(BedrockConfig(region="us-east-1"), boto_client=client)
+
+        result = _executor(provider).invoke(_row())
+
+        # The provider's message is about the request, so the tenant's own
+        # results table keeps it.
+        assert MARKER in result.error
+        assert "row_failed" in logged()
         assert MARKER not in logged()
 
     def test_retry(self, logged: Callable[[], str]) -> None:

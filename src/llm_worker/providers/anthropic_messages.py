@@ -71,6 +71,18 @@ class AnthropicMessagesProvider(LLMProvider):
     def error_request_id(self, exc: BaseException) -> str | None:
         return exc.request_id if isinstance(exc, APIStatusError) else None
 
+    def error_message(self, exc: BaseException) -> str | None:
+        if not isinstance(exc, APIStatusError):
+            return None
+        # The SDK's own message prefixes the status and the raw body; the body's
+        # message is the backend's. Vertex wraps its body in a list.
+        body = exc.body[0] if isinstance(exc.body, list) and exc.body else exc.body
+        if isinstance(body, dict):
+            error = body.get("error")
+            if isinstance(error, dict) and isinstance(error.get("message"), str):
+                return error["message"]
+        return exc.message
+
     def classify_error(self, exc: BaseException) -> ErrorDisposition:
         # Classify server errors by status code: the clients map them to
         # different classes (the Vertex client raises InternalServerError for
