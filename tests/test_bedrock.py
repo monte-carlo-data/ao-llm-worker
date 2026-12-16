@@ -67,8 +67,11 @@ def _tool_response(tool_input=None):
     }
 
 
-def _client_error(code, message="error"):
-    return ClientError({"Error": {"Code": code, "Message": message}}, "Converse")
+def _client_error(code, message="error", status=None):
+    response: dict = {"Error": {"Code": code, "Message": message}}
+    if status is not None:
+        response["ResponseMetadata"] = {"HTTPStatusCode": status}
+    return ClientError(response, "Converse")
 
 
 class TestBuildConverseKwargs:
@@ -535,6 +538,23 @@ class TestClassifyError:
     def test_non_retryable_codes_fail_row(self, mocker, code):
         provider = _provider(mocker.Mock())
         assert provider.classify_error(_client_error(code)) == ErrorDisposition.FAIL_ROW
+
+    # botocore retried these by status before the client made one attempt.
+    @pytest.mark.parametrize("status", [500, 502, 503, 504])
+    def test_server_error_status_retries_whatever_the_code(self, mocker, status):
+        provider = _provider(mocker.Mock())
+        exc = _client_error("BadGateway", status=status)
+        assert provider.classify_error(exc) == ErrorDisposition.RETRY
+
+    def test_non_retryable_code_fails_row_despite_server_error_status(self, mocker):
+        provider = _provider(mocker.Mock())
+        exc = _client_error("ValidationException", status=500)
+        assert provider.classify_error(exc) == ErrorDisposition.FAIL_ROW
+
+    def test_unknown_code_with_client_error_status_fails_row(self, mocker):
+        provider = _provider(mocker.Mock())
+        exc = _client_error("SomethingElse", status=400)
+        assert provider.classify_error(exc) == ErrorDisposition.FAIL_ROW
 
     def test_transport_error_retries(self, mocker):
         provider = _provider(mocker.Mock())

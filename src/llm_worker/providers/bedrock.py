@@ -61,6 +61,10 @@ THROTTLE_ERROR_CODES = {
     "ThrottlingException",
 }
 
+# HTTP statuses botocore's legacy mode retries whatever the error code. The
+# client makes one attempt by default, so the executor retries them instead.
+RETRYABLE_HTTP_STATUSES = frozenset({500, 502, 503, 504})
+
 RETRYABLE_TRANSPORT_ERRORS = (
     EndpointConnectionError,
     ConnectTimeoutError,
@@ -93,7 +97,8 @@ def _is_retryable(exc: BaseException) -> bool:
         error_code = _error_code(exc)
         if error_code in NON_RETRYABLE_ERROR_CODES:
             return False
-        return error_code in RETRYABLE_ERROR_CODES
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        return error_code in RETRYABLE_ERROR_CODES or status in RETRYABLE_HTTP_STATUSES
     return isinstance(exc, RETRYABLE_TRANSPORT_ERRORS)
 
 
