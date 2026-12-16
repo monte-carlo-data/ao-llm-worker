@@ -35,7 +35,7 @@ turn ends only when the slowest call in its page returns. So a batch can wait
 behind every other busy tenant's turn, even turns for batches due later. One
 slow call holds up every tenant: with retries, it can take the per-call bound in
 [Shutdown](#shutdown) once per attempt, up to `RETRY_MAX_ATTEMPTS`, plus
-backoff. On Bedrock with the defaults that's about 50 minutes. A smaller
+backoff. On Bedrock with the defaults that's about 10 minutes. A smaller
 `BATCH_PAGE_SIZE` shortens a typical turn while it's larger than `MAX_WORKERS`,
 but not a slow call. A single-tenant install isn't affected.
 
@@ -144,8 +144,8 @@ throttle reaches the worker's per-model pause at once (see
 [Throttling](#throttling)), and the worker retries other transient errors itself.
 With more, botocore retries throttles and transient errors inside the call
 first. The worker sets botocore's retry mode and attempts itself, so botocore's
-`AWS_MAX_ATTEMPTS` and `AWS_RETRY_MODE` don't apply. Its connection pool holds `MAX_WORKERS` connections, one per worker
-thread.
+`AWS_MAX_ATTEMPTS` and `AWS_RETRY_MODE` don't apply. Its connection pool holds
+`MAX_WORKERS` connections, one per worker thread.
 
 On the `bedrock` provider, a `converse()` call resolves through a
 cost-attribution inference profile ARN when `BEDROCK_INFERENCE_PROFILES` maps
@@ -199,7 +199,9 @@ Foundry.
 
 Other transient errors, such as 5xx responses (including Vertex 503 and 504),
 timeouts and connection errors, are retried up to `RETRY_MAX_ATTEMPTS` and then
-fail the row.
+fail the row. On Vertex and Foundry, 408 and 409 responses and any response
+with `x-should-retry: true` are retried too, as the Anthropic SDK would have
+retried them.
 
 The worker logs `llm_throttle_pause` when a model pauses and `row_deferred` for
 each deferred row. A turn that deferred rows logs `batch_deferred` instead of
@@ -249,8 +251,9 @@ SDK's own attempts, plus a few seconds of backoff between attempts: botocore
 makes `BEDROCK_MAX_ATTEMPTS` attempts and the Anthropic SDK
 `ANTHROPIC_MAX_ATTEMPTS`, 1 each by default. Size the termination grace period
 with that in mind. Once the worker is stopping, it writes the results it
-already holds within about a second, then each result as its call returns. So a kill while slow calls drain
-loses only those calls. The next worker processes them again.
+already holds within about a second, then each result as its call returns. So a
+kill while slow calls drain loses only those calls. The next worker processes
+them again.
 
 ## Quick start
 

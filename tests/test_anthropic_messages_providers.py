@@ -340,7 +340,7 @@ class TestClassifyError:
         [
             (429, ErrorDisposition.THROTTLED),
             (529, ErrorDisposition.THROTTLED),
-            # The SDK retried 408 and 409 before the client made one attempt.
+            # The SDK would retry these itself; with one attempt, the executor does.
             (408, ErrorDisposition.RETRY),
             (409, ErrorDisposition.RETRY),
             (500, ErrorDisposition.RETRY),
@@ -352,8 +352,7 @@ class TestClassifyError:
         provider = backend.make(mocker.Mock())
         assert provider.classify_error(_sdk_status_error(client, status)) == disposition
 
-    # The SDK retried any response that asks for it, before the client made one
-    # attempt.
+    # The SDK would retry this itself; with one attempt, the executor does.
     @pytest.mark.parametrize("client", ["vertex", "base"])
     def test_should_retry_header_retries(self, backend, mocker, client):
         provider = backend.make(mocker.Mock())

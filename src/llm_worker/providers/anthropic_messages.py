@@ -95,7 +95,8 @@ class AnthropicMessagesProvider(LLMProvider):
         return ErrorDisposition.FAIL_ROW  # BadRequestError, NotFoundError, other
 
 
-# Statuses below 500 that the SDK retries: request timeout and lock conflict.
+# Statuses below 500 that the SDK retries, besides 429 (a throttle): request
+# timeout and lock conflict.
 _RETRYABLE_STATUSES = frozenset({408, 409})
 
 

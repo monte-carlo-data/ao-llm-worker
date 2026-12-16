@@ -24,10 +24,9 @@ from botocore.config import Config
 from botocore.exceptions import (
     ClientError,
     ConnectionClosedError,
-    ConnectTimeoutError,
-    EndpointConnectionError,
     ReadTimeoutError,
 )
+from botocore.exceptions import ConnectionError as BotocoreConnectionError
 
 from llm_worker.config import DEFAULT_MAX_WORKERS, BedrockConfig
 from llm_worker.contract import ContractRequest, resolve_model_ref
@@ -65,9 +64,10 @@ THROTTLE_ERROR_CODES = {
 # client makes one attempt by default, so the executor retries them instead.
 RETRYABLE_HTTP_STATUSES = frozenset({500, 502, 503, 504})
 
+# The errors botocore's legacy mode retries. BotocoreConnectionError covers
+# endpoint, connect-timeout, TLS and proxy failures.
 RETRYABLE_TRANSPORT_ERRORS = (
-    EndpointConnectionError,
-    ConnectTimeoutError,
+    BotocoreConnectionError,
     ReadTimeoutError,
     ConnectionClosedError,
 )

@@ -2,7 +2,12 @@ import json
 import time
 
 import pytest
-from botocore.exceptions import ClientError, EndpointConnectionError
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    ProxyConnectionError,
+    SSLError,
+)
 
 from llm_worker.config import BedrockConfig
 from llm_worker.contract import ContractRequest, OutputFormat, Tool
@@ -539,7 +544,8 @@ class TestClassifyError:
         provider = _provider(mocker.Mock())
         assert provider.classify_error(_client_error(code)) == ErrorDisposition.FAIL_ROW
 
-    # botocore retried these by status before the client made one attempt.
+    # botocore's legacy mode would retry these by status; with one attempt,
+    # the executor does.
     @pytest.mark.parametrize("status", [500, 502, 503, 504])
     def test_server_error_status_retries_whatever_the_code(self, mocker, status):
         provider = _provider(mocker.Mock())
@@ -559,6 +565,21 @@ class TestClassifyError:
     def test_transport_error_retries(self, mocker):
         provider = _provider(mocker.Mock())
         exc = EndpointConnectionError(endpoint_url="https://bedrock.example.com")
+        assert provider.classify_error(exc) == ErrorDisposition.RETRY
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            SSLError(
+                endpoint_url="https://bedrock.example.com", error=Exception("eof")
+            ),
+            ProxyConnectionError(
+                proxy_url="https://proxy.example.com", error=Exception("reset")
+            ),
+        ],
+    )
+    def test_tls_and_proxy_errors_retry(self, mocker, exc):
+        provider = _provider(mocker.Mock())
         assert provider.classify_error(exc) == ErrorDisposition.RETRY
 
     def test_generic_exception_fails_row(self, mocker):
