@@ -24,10 +24,9 @@ from botocore.config import Config
 from botocore.exceptions import (
     ClientError,
     ConnectionClosedError,
-    ConnectTimeoutError,
-    EndpointConnectionError,
     ReadTimeoutError,
 )
+from botocore.exceptions import ConnectionError as BotocoreConnectionError
 
 from llm_worker.config import DEFAULT_MAX_WORKERS, BedrockConfig
 from llm_worker.contract import ContractRequest, resolve_model_ref
@@ -61,9 +60,14 @@ THROTTLE_ERROR_CODES = {
     "ThrottlingException",
 }
 
+# HTTP statuses botocore's legacy mode retries whatever the error code. The
+# client makes one attempt by default, so the executor retries them instead.
+RETRYABLE_HTTP_STATUSES = frozenset({500, 502, 503, 504})
+
+# The errors botocore's legacy mode retries. BotocoreConnectionError covers
+# endpoint, connect-timeout, TLS and proxy failures.
 RETRYABLE_TRANSPORT_ERRORS = (
-    EndpointConnectionError,
-    ConnectTimeoutError,
+    BotocoreConnectionError,
     ReadTimeoutError,
     ConnectionClosedError,
 )
@@ -93,7 +97,8 @@ def _is_retryable(exc: BaseException) -> bool:
         error_code = _error_code(exc)
         if error_code in NON_RETRYABLE_ERROR_CODES:
             return False
-        return error_code in RETRYABLE_ERROR_CODES
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        return error_code in RETRYABLE_ERROR_CODES or status in RETRYABLE_HTTP_STATUSES
     return isinstance(exc, RETRYABLE_TRANSPORT_ERRORS)
 
 

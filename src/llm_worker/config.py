@@ -15,8 +15,12 @@ DEFAULT_THROTTLE_MAX_ROW_AGE_SECONDS = 600
 # How long past a batch's deadline the worker waits before closing it out. Readers
 # can poll a little past the wait they record.
 DEFAULT_DEADLINE_GRACE_SECONDS = 120
-# botocore's own default in its legacy retry mode, which retries throttles too.
-DEFAULT_BEDROCK_MAX_ATTEMPTS = 5
+# One attempt, so a throttle reaches the executor's per-model pause at once
+# instead of after botocore's retries. The executor retries other transient
+# errors itself (RETRY_MAX_ATTEMPTS).
+DEFAULT_BEDROCK_MAX_ATTEMPTS = 1
+# The same for the Anthropic client on Vertex and Foundry.
+DEFAULT_ANTHROPIC_MAX_ATTEMPTS = 1
 
 
 @dataclass(frozen=True)
@@ -58,6 +62,9 @@ class VertexConfig:
     # upstream request so it fails fast (→ retry → failed row) instead of blocking
     # the whole batch forever.
     timeout: float = 120.0
+    # Attempts the Anthropic client makes for one call, the first included. Like
+    # BedrockConfig.max_attempts, its retries happen inside the call.
+    max_attempts: int = DEFAULT_ANTHROPIC_MAX_ATTEMPTS
 
 
 @dataclass(frozen=True)
@@ -65,8 +72,9 @@ class FoundryConfig:
     provider: ClassVar[str] = "foundry"
     cloud: ClassVar[str] = "azure"
     resource: str
-    # See VertexConfig.timeout.
+    # See VertexConfig.timeout and VertexConfig.max_attempts.
     timeout: float = 120.0
+    max_attempts: int = DEFAULT_ANTHROPIC_MAX_ATTEMPTS
 
 
 # The one provider config for this deployment — exactly one variant, so illegal
@@ -171,8 +179,10 @@ def load_vertex_config() -> VertexConfig:
     return VertexConfig(
         project=_require_env("ANTHROPIC_VERTEX_PROJECT_ID"),
         region=os.environ.get("CLOUD_ML_REGION", "global"),
-        # Anthropic-client providers (Vertex/Foundry) share one request timeout.
+        # Anthropic-client providers (Vertex/Foundry) share one request timeout
+        # and one attempts setting.
         timeout=_parse_env_float("LLM_REQUEST_TIMEOUT_SECONDS", "120"),
+        max_attempts=_anthropic_max_attempts(),
     )
 
 
@@ -180,7 +190,12 @@ def load_foundry_config() -> FoundryConfig:
     return FoundryConfig(
         resource=_require_env("ANTHROPIC_FOUNDRY_RESOURCE"),
         timeout=_parse_env_float("LLM_REQUEST_TIMEOUT_SECONDS", "120"),
+        max_attempts=_anthropic_max_attempts(),
     )
+
+
+def _anthropic_max_attempts() -> int:
+    return _parse_env_int("ANTHROPIC_MAX_ATTEMPTS", str(DEFAULT_ANTHROPIC_MAX_ATTEMPTS))
 
 
 def load_config() -> ServiceConfig:

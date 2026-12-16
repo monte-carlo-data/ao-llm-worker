@@ -18,12 +18,12 @@ def test_load_provider_config_default_bedrock(monkeypatch):
     assert cfg.cloud == "aws"
     assert cfg.region == "us-east-1"
     assert cfg.inference_profiles == {}
-    assert cfg.max_attempts == 5
+    assert cfg.max_attempts == 1
 
 
 def test_bedrock_max_attempts_from_env(monkeypatch):
-    monkeypatch.setenv("BEDROCK_MAX_ATTEMPTS", "1")
-    assert load_provider_config("bedrock").max_attempts == 1
+    monkeypatch.setenv("BEDROCK_MAX_ATTEMPTS", "5")
+    assert load_provider_config("bedrock").max_attempts == 5
 
 
 @pytest.mark.parametrize("raw", ["0", "-1", "two"])
@@ -85,12 +85,14 @@ def test_bedrock_inference_profiles_rejects_malformed_env(monkeypatch, raw):
 def test_load_vertex_config(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_VERTEX_PROJECT_ID", "mc-proj")
     monkeypatch.setenv("CLOUD_ML_REGION", "us-east5")
+    monkeypatch.delenv("ANTHROPIC_MAX_ATTEMPTS", raising=False)
     cfg = load_provider_config("vertex")
     assert isinstance(cfg, VertexConfig)
     assert cfg.cloud == "gcp"
     assert cfg.project == "mc-proj"
     assert cfg.region == "us-east5"
     assert cfg.timeout == 120.0
+    assert cfg.max_attempts == 1
 
 
 def test_vertex_region_defaults_to_global(monkeypatch):
@@ -101,11 +103,29 @@ def test_vertex_region_defaults_to_global(monkeypatch):
 
 def test_load_foundry_config(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_FOUNDRY_RESOURCE", "mc-foundry")
+    monkeypatch.delenv("ANTHROPIC_MAX_ATTEMPTS", raising=False)
     cfg = load_provider_config("foundry")
     assert isinstance(cfg, FoundryConfig)
     assert cfg.cloud == "azure"
     assert cfg.resource == "mc-foundry"
     assert cfg.timeout == 120.0
+    assert cfg.max_attempts == 1
+
+
+@pytest.mark.parametrize("provider", ["vertex", "foundry"])
+def test_anthropic_max_attempts_from_env(monkeypatch, provider):
+    monkeypatch.setenv("ANTHROPIC_VERTEX_PROJECT_ID", "mc-proj")
+    monkeypatch.setenv("ANTHROPIC_FOUNDRY_RESOURCE", "mc-foundry")
+    monkeypatch.setenv("ANTHROPIC_MAX_ATTEMPTS", "3")
+    assert load_provider_config(provider).max_attempts == 3
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "two"])
+def test_anthropic_max_attempts_rejects_invalid(monkeypatch, raw):
+    monkeypatch.setenv("ANTHROPIC_VERTEX_PROJECT_ID", "mc-proj")
+    monkeypatch.setenv("ANTHROPIC_MAX_ATTEMPTS", raw)
+    with pytest.raises(ValueError, match="ANTHROPIC_MAX_ATTEMPTS"):
+        load_provider_config("vertex")
 
 
 def test_request_timeout_override(monkeypatch):

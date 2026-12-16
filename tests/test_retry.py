@@ -34,7 +34,9 @@ class TestIsRetryable:
 
     @pytest.mark.parametrize("exc_class", RETRYABLE_TRANSPORT_ERRORS)
     def test_transport_exceptions_are_retryable(self, exc_class):
-        exc = exc_class(endpoint_url="https://bedrock.us-east-1.amazonaws.com")
+        exc = exc_class(
+            endpoint_url="https://bedrock.us-east-1.amazonaws.com", error="reset"
+        )
         assert _is_retryable(exc)
 
     def test_bare_botocore_error_is_not_retryable(self):

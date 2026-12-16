@@ -80,12 +80,24 @@ class AnthropicMessagesProvider(LLMProvider):
         if isinstance(exc, RateLimitError) or status == 529:
             return ErrorDisposition.THROTTLED
         if isinstance(exc, (APIConnectionError, APITimeoutError)) or (
-            status is not None and status >= 500
+            status is not None and (status >= 500 or status in _RETRYABLE_STATUSES)
+        ):
+            return ErrorDisposition.RETRY
+        # A response that asks to be retried. The client makes one attempt by
+        # default, so the executor retries it instead of the SDK.
+        if (
+            isinstance(exc, APIStatusError)
+            and exc.response.headers.get("x-should-retry") == "true"
         ):
             return ErrorDisposition.RETRY
         if isinstance(exc, (AuthenticationError, PermissionDeniedError)):
             return ErrorDisposition.ABORT_BATCH
         return ErrorDisposition.FAIL_ROW  # BadRequestError, NotFoundError, other
+
+
+# Statuses below 500 that the SDK retries, besides 429 (a throttle): request
+# timeout and lock conflict.
+_RETRYABLE_STATUSES = frozenset({408, 409})
 
 
 def _is_temperature_rejection(exc: BadRequestError) -> bool:
