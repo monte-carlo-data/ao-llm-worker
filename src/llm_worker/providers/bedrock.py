@@ -182,10 +182,11 @@ class BedrockProvider(LLMProvider):
         # state so it isn't lost when resolution flips between ARN/bare id.
         return self._complete_with_temperature_fallback(
             model,
-            call=lambda include_temperature: self._client.converse(
-                **_build_converse_kwargs(
+            call=lambda include_temperature: self._converse_on_open_connection(
+                model,
+                _build_converse_kwargs(
                     request, resolved_model, include_temperature=include_temperature
-                )
+                ),
             ),
             exception_type=ClientError,
             is_rejection=_is_temperature_rejection,
@@ -193,6 +194,17 @@ class BedrockProvider(LLMProvider):
             omit_temperature=omits_temperature(request),
             resolved_model=resolved_model,
         )
+
+    def _converse_on_open_connection(self, model: str, kwargs: dict):
+        # A pooled connection the endpoint closed while it sat idle fails at
+        # once, before the request reaches the model. Retry it once without
+        # backoff, as botocore would with more attempts; the executor handles a
+        # second failure.
+        try:
+            return self._client.converse(**kwargs)
+        except ConnectionClosedError:
+            logger.info("bedrock_connection_closed", extra={"model_id": model})
+            return self._client.converse(**kwargs)
 
     def classify_error(self, exc: BaseException) -> ErrorDisposition:
         if isinstance(exc, ClientError):
