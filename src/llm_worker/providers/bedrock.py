@@ -128,6 +128,7 @@ class BedrockProvider(LLMProvider):
                 max_pool_connections=max_pool_connections,
             ),
         )
+        self._max_pool_connections = max_pool_connections
         self._inference_profiles = config.inference_profiles
         self._profile_invalid_since: dict[str, float] = {}
         self._unmapped_models_warned: set[str] = set()
@@ -197,14 +198,16 @@ class BedrockProvider(LLMProvider):
 
     def _converse_on_open_connection(self, model: str, kwargs: dict):
         # A pooled connection the endpoint closed while it sat idle fails at
-        # once, before the request reaches the model. Retry it once without
-        # backoff, as botocore would with more attempts; the executor handles a
-        # second failure.
-        try:
-            return self._client.converse(**kwargs)
-        except ConnectionClosedError:
-            logger.info("bedrock_connection_closed", extra={"model_id": model})
-            return self._client.converse(**kwargs)
+        # once, before the request reaches the model. Retry without backoff, as
+        # botocore would with more attempts. After a long idle the whole pool
+        # can be dead; each closed connection leaves the pool, so pool size + 1
+        # attempts reach a new one. The executor handles a failure after that.
+        for _ in range(self._max_pool_connections):
+            try:
+                return self._client.converse(**kwargs)
+            except ConnectionClosedError:
+                logger.info("bedrock_connection_closed", extra={"model_id": model})
+        return self._client.converse(**kwargs)
 
     def classify_error(self, exc: BaseException) -> ErrorDisposition:
         if isinstance(exc, ClientError):

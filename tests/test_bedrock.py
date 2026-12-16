@@ -24,11 +24,11 @@ from llm_worker.providers.bedrock import (
 )
 
 
-def _provider(mock_boto, inference_profiles=None):
+def _provider(mock_boto, inference_profiles=None, **kwargs):
     config = BedrockConfig(
         region="us-east-1", inference_profiles=inference_profiles or {}
     )
-    return BedrockProvider(config, boto_client=mock_boto)
+    return BedrockProvider(config, boto_client=mock_boto, **kwargs)
 
 
 def _req(
@@ -220,7 +220,7 @@ class TestComplete:
         with pytest.raises(ClientError):
             _provider(mock_boto).complete(_req())
 
-    def test_retries_a_closed_connection_once_without_waiting(self, mocker, caplog):
+    def test_retries_a_closed_connection_without_waiting(self, mocker, caplog):
         mock_boto = mocker.Mock()
         mock_boto.converse.side_effect = [_closed(), _text_response("ok")]
         sleep = mocker.patch("time.sleep")
@@ -237,14 +237,38 @@ class TestComplete:
         # One llm_call line covers both attempts.
         assert messages.count("llm_call") == 1
 
-    def test_raises_when_the_retried_connection_is_closed_too(self, mocker):
+    def test_retries_closed_connections_until_one_is_live(self, mocker, caplog):
+        # A burst after a long idle can find the whole pool dead, so the retry
+        # may land on another closed connection.
         mock_boto = mocker.Mock()
-        mock_boto.converse.side_effect = [_closed(), _closed(), _text_response()]
+        mock_boto.converse.side_effect = [
+            _closed(),
+            _closed(),
+            _closed(),
+            _text_response("ok"),
+        ]
+        sleep = mocker.patch("time.sleep")
+
+        with caplog.at_level("INFO"):
+            response = _provider(mock_boto, max_pool_connections=3).complete(_req())
+
+        assert response.output == {"output_text": "ok"}
+        assert mock_boto.converse.call_count == 4
+        sleep.assert_not_called()
+        messages = [r.msg for r in caplog.records]
+        assert messages.count("bedrock_connection_closed") == 3
+        assert messages.count("llm_call") == 1
+
+    def test_raises_once_every_pooled_connection_was_closed(self, mocker):
+        # Each closed connection leaves the pool, so pool size + 1 attempts
+        # reach a new connection; a failure there isn't a stale one.
+        mock_boto = mocker.Mock()
+        mock_boto.converse.side_effect = [_closed()] * 4 + [_text_response()]
 
         with pytest.raises(ConnectionClosedError):
-            _provider(mock_boto).complete(_req())
+            _provider(mock_boto, max_pool_connections=2).complete(_req())
 
-        assert mock_boto.converse.call_count == 2
+        assert mock_boto.converse.call_count == 3
 
 
 class TestInferenceProfileResolution:
