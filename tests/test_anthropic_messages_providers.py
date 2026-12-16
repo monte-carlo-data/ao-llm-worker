@@ -217,7 +217,7 @@ class TestTemperatureFallback:
         assert client.messages.create.call_count == 1
 
 
-def _sdk_status_error(client, status):
+def _sdk_status_error(client, status, headers=None):
     """The error the SDK client itself raises for an HTTP status."""
     if client == "vertex":
         sdk = anthropic.AnthropicVertex(
@@ -226,7 +226,7 @@ def _sdk_status_error(client, status):
     else:
         sdk = anthropic.Anthropic(api_key="k")
     request = httpx.Request("POST", "https://anthropic.example.com")
-    response = httpx.Response(status, request=request)
+    response = httpx.Response(status, request=request, headers=headers)
     return sdk._make_status_error("err", body=None, response=response)
 
 
@@ -340,6 +340,9 @@ class TestClassifyError:
         [
             (429, ErrorDisposition.THROTTLED),
             (529, ErrorDisposition.THROTTLED),
+            # The SDK retried 408 and 409 before the client made one attempt.
+            (408, ErrorDisposition.RETRY),
+            (409, ErrorDisposition.RETRY),
             (500, ErrorDisposition.RETRY),
             (503, ErrorDisposition.RETRY),
             (504, ErrorDisposition.RETRY),
@@ -348,6 +351,14 @@ class TestClassifyError:
     def test_sdk_status_errors(self, backend, mocker, client, status, disposition):
         provider = backend.make(mocker.Mock())
         assert provider.classify_error(_sdk_status_error(client, status)) == disposition
+
+    # The SDK retried any response that asks for it, before the client made one
+    # attempt.
+    @pytest.mark.parametrize("client", ["vertex", "base"])
+    def test_should_retry_header_retries(self, backend, mocker, client):
+        provider = backend.make(mocker.Mock())
+        error = _sdk_status_error(client, 400, headers={"x-should-retry": "true"})
+        assert provider.classify_error(error) == ErrorDisposition.RETRY
 
     def test_timeout_retries(self, backend, mocker):
         provider = backend.make(mocker.Mock())
