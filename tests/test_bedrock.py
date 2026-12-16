@@ -4,6 +4,7 @@ import time
 import pytest
 from botocore.exceptions import (
     ClientError,
+    ConnectionClosedError,
     EndpointConnectionError,
     ProxyConnectionError,
     SSLError,
@@ -77,6 +78,10 @@ def _client_error(code, message="error", status=None):
     if status is not None:
         response["ResponseMetadata"] = {"HTTPStatusCode": status}
     return ClientError(response, "Converse")
+
+
+def _closed():
+    return ConnectionClosedError(endpoint_url="https://bedrock.example.com")
 
 
 class TestBuildConverseKwargs:
@@ -214,6 +219,32 @@ class TestComplete:
 
         with pytest.raises(ClientError):
             _provider(mock_boto).complete(_req())
+
+    def test_retries_a_closed_connection_once_without_waiting(self, mocker, caplog):
+        mock_boto = mocker.Mock()
+        mock_boto.converse.side_effect = [_closed(), _text_response("ok")]
+        sleep = mocker.patch("time.sleep")
+
+        with caplog.at_level("INFO"):
+            response = _provider(mock_boto).complete(_req())
+
+        assert response.output == {"output_text": "ok"}
+        first, second = mock_boto.converse.call_args_list
+        assert first == second
+        sleep.assert_not_called()
+        messages = [r.msg for r in caplog.records]
+        assert messages.count("bedrock_connection_closed") == 1
+        # One llm_call line covers both attempts.
+        assert messages.count("llm_call") == 1
+
+    def test_raises_when_the_retried_connection_is_closed_too(self, mocker):
+        mock_boto = mocker.Mock()
+        mock_boto.converse.side_effect = [_closed(), _closed(), _text_response()]
+
+        with pytest.raises(ConnectionClosedError):
+            _provider(mock_boto).complete(_req())
+
+        assert mock_boto.converse.call_count == 2
 
 
 class TestInferenceProfileResolution:
