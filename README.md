@@ -145,12 +145,7 @@ throttle reaches the worker's per-model pause at once (see
 With more, botocore retries throttles and transient errors inside the call
 first. The worker sets botocore's retry mode and attempts itself, so botocore's
 `AWS_MAX_ATTEMPTS` and `AWS_RETRY_MODE` don't apply. Its connection pool holds
-`MAX_WORKERS` connections, one per worker thread. A pooled connection that
-Bedrock closed while it sat idle fails the call at once. The worker logs
-`bedrock_connection_closed` and retries the call straight away, until it gets a
-live connection. After a long idle every pooled connection may be closed, so it
-makes up to `MAX_WORKERS` + 1 attempts, enough to reach a new connection, and
-leaves a failure after that to its own retries.
+`MAX_WORKERS` connections, one per worker thread.
 
 On the `bedrock` provider, a `converse()` call resolves through a
 cost-attribution inference profile ARN when `BEDROCK_INFERENCE_PROFILES` maps
@@ -161,8 +156,9 @@ and the ARN is skipped for 300 seconds before being tried again.
 ### Throttling
 
 A throttled call doesn't fail its row. Throttles are Bedrock's
-`ThrottlingException` and, on Vertex and Foundry, 429 (rate limit) and 529
-(overloaded).
+`ThrottlingException` and any other Bedrock 429 or 509 (except
+`ModelNotReadyException`, which is retried), and, on Vertex and Foundry, 429
+(rate limit) and 529 (overloaded).
 
 By default every provider's client makes one attempt per call, so a throttle
 reaches the worker as soon as the provider sends it. An SDK that retried the
@@ -206,7 +202,8 @@ Other transient errors, such as 5xx responses (including Vertex 503 and 504),
 timeouts and connection errors, are retried up to `RETRY_MAX_ATTEMPTS` and then
 fail the row. On Vertex and Foundry, 408 and 409 responses and any response
 with `x-should-retry: true` are retried too, as the Anthropic SDK would have
-retried them.
+retried them; a 408 or 409 with `x-should-retry: false` is not. An
+authentication or permission error stops the batch, whatever the header says.
 
 The worker logs `llm_throttle_pause` when a model pauses and `row_deferred` for
 each deferred row. A turn that deferred rows logs `batch_deferred` instead of

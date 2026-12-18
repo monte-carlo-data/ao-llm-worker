@@ -61,8 +61,11 @@ THROTTLE_ERROR_CODES = {
 }
 
 # HTTP statuses botocore's legacy mode retries whatever the error code. The
-# client makes one attempt by default, so the executor retries them instead.
+# client makes one attempt by default, so the executor retries them instead:
+# server errors as retries, and too-many-requests and limit-exceeded as
+# throttles.
 RETRYABLE_HTTP_STATUSES = frozenset({500, 502, 503, 504})
+THROTTLE_HTTP_STATUSES = frozenset({429, 509})
 
 # The errors botocore's legacy mode retries. BotocoreConnectionError covers
 # endpoint, connect-timeout, TLS and proxy failures.
@@ -92,13 +95,19 @@ def _is_profile_arn_error(exc: ClientError) -> bool:
     return _error_code(exc) in _PROFILE_ARN_ERROR_CODES
 
 
+def _http_status(exc: ClientError) -> int | None:
+    return exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+
+
 def _is_retryable(exc: BaseException) -> bool:
     if isinstance(exc, ClientError):
         error_code = _error_code(exc)
         if error_code in NON_RETRYABLE_ERROR_CODES:
             return False
-        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-        return error_code in RETRYABLE_ERROR_CODES or status in RETRYABLE_HTTP_STATUSES
+        return (
+            error_code in RETRYABLE_ERROR_CODES
+            or _http_status(exc) in RETRYABLE_HTTP_STATUSES
+        )
     return isinstance(exc, RETRYABLE_TRANSPORT_ERRORS)
 
 
@@ -128,7 +137,6 @@ class BedrockProvider(LLMProvider):
                 max_pool_connections=max_pool_connections,
             ),
         )
-        self._max_pool_connections = max_pool_connections
         self._inference_profiles = config.inference_profiles
         self._profile_invalid_since: dict[str, float] = {}
         self._unmapped_models_warned: set[str] = set()
@@ -183,11 +191,10 @@ class BedrockProvider(LLMProvider):
         # state so it isn't lost when resolution flips between ARN/bare id.
         return self._complete_with_temperature_fallback(
             model,
-            call=lambda include_temperature: self._converse_on_open_connection(
-                model,
-                _build_converse_kwargs(
+            call=lambda include_temperature: self._client.converse(
+                **_build_converse_kwargs(
                     request, resolved_model, include_temperature=include_temperature
-                ),
+                )
             ),
             exception_type=ClientError,
             is_rejection=_is_temperature_rejection,
@@ -195,19 +202,6 @@ class BedrockProvider(LLMProvider):
             omit_temperature=omits_temperature(request),
             resolved_model=resolved_model,
         )
-
-    def _converse_on_open_connection(self, model: str, kwargs: dict):
-        # A pooled connection the endpoint closed while it sat idle fails at
-        # once, before the request reaches the model. Retry without backoff, as
-        # botocore would with more attempts. After a long idle the whole pool
-        # can be dead; each closed connection leaves the pool, so pool size + 1
-        # attempts reach a new one. The executor handles a failure after that.
-        for _ in range(self._max_pool_connections):
-            try:
-                return self._client.converse(**kwargs)
-            except ConnectionClosedError:
-                logger.info("bedrock_connection_closed", extra={"model_id": model})
-        return self._client.converse(**kwargs)
 
     def classify_error(self, exc: BaseException) -> ErrorDisposition:
         if isinstance(exc, ClientError):
@@ -217,6 +211,13 @@ class BedrockProvider(LLMProvider):
                 return ErrorDisposition.THROTTLED
         if _is_retryable(exc):
             return ErrorDisposition.RETRY
+        # After the code checks, so ModelNotReadyException, a 429, keeps its retry.
+        if (
+            isinstance(exc, ClientError)
+            and _error_code(exc) not in NON_RETRYABLE_ERROR_CODES
+            and _http_status(exc) in THROTTLE_HTTP_STATUSES
+        ):
+            return ErrorDisposition.THROTTLED
         return ErrorDisposition.FAIL_ROW
 
     def response_request_id(self, raw_response: object) -> str | None:

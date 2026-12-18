@@ -2,14 +2,16 @@ import pytest
 from botocore.exceptions import (
     BotoCoreError,
     ClientError,
+    ConnectionClosedError,
+    EndpointConnectionError,
     NoCredentialsError,
     NoRegionError,
     ParamValidationError,
+    ReadTimeoutError,
 )
 
 from llm_worker.providers.bedrock import (
     NON_RETRYABLE_ERROR_CODES,
-    RETRYABLE_TRANSPORT_ERRORS,
     _is_retryable,
 )
 
@@ -32,7 +34,12 @@ class TestIsRetryable:
     def test_model_not_ready_is_retryable(self):
         assert _is_retryable(_client_error("ModelNotReadyException"))
 
-    @pytest.mark.parametrize("exc_class", RETRYABLE_TRANSPORT_ERRORS)
+    # Listed, not taken from RETRYABLE_TRANSPORT_ERRORS, so dropping one from
+    # that tuple fails here.
+    @pytest.mark.parametrize(
+        "exc_class",
+        [EndpointConnectionError, ReadTimeoutError, ConnectionClosedError],
+    )
     def test_transport_exceptions_are_retryable(self, exc_class):
         exc = exc_class(
             endpoint_url="https://bedrock.us-east-1.amazonaws.com", error="reset"
