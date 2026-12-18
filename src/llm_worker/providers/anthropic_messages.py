@@ -79,13 +79,30 @@ class AnthropicMessagesProvider(LLMProvider):
         # 429 is a quota rejection and 529 is backend overload: both mean back off.
         if isinstance(exc, RateLimitError) or status == 529:
             return ErrorDisposition.THROTTLED
+        if isinstance(exc, (AuthenticationError, PermissionDeniedError)):
+            return ErrorDisposition.ABORT_BATCH
         if isinstance(exc, (APIConnectionError, APITimeoutError)) or (
             status is not None and status >= 500
         ):
             return ErrorDisposition.RETRY
-        if isinstance(exc, (AuthenticationError, PermissionDeniedError)):
-            return ErrorDisposition.ABORT_BATCH
+        # The client makes one attempt by default, so the executor follows the
+        # retry rules the SDK would: a response's x-should-retry header first,
+        # then the status.
+        should_retry = (
+            exc.response.headers.get("x-should-retry")
+            if isinstance(exc, APIStatusError)
+            else None
+        )
+        if should_retry == "true" or (
+            should_retry != "false" and status in _RETRYABLE_STATUSES
+        ):
+            return ErrorDisposition.RETRY
         return ErrorDisposition.FAIL_ROW  # BadRequestError, NotFoundError, other
+
+
+# Statuses below 500 that the SDK retries, besides 429 (a throttle): request
+# timeout and lock conflict.
+_RETRYABLE_STATUSES = frozenset({408, 409})
 
 
 def _is_temperature_rejection(exc: BadRequestError) -> bool:

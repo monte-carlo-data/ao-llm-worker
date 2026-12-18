@@ -33,4 +33,6 @@ class FoundryProvider(AnthropicMessagesProvider):
             resource=config.resource,
             azure_ad_token_provider=token_provider,
             timeout=config.timeout,
+            # The SDK counts retries, not attempts.
+            max_retries=config.max_attempts - 1,
         )

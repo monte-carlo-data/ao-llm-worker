@@ -19,6 +19,20 @@ class TestBuildClient:
 
         assert fake_vertex.call_args.kwargs["timeout"] == 90.0
 
+    def test_makes_one_attempt_by_default(self, mocker):
+        fake_vertex = mocker.patch("llm_worker.providers.vertex.AnthropicVertex")
+
+        VertexProvider(VertexConfig(project="mc-proj", region="global"))
+
+        assert fake_vertex.call_args.kwargs["max_retries"] == 0
+
+    def test_makes_the_configured_attempts(self, mocker):
+        fake_vertex = mocker.patch("llm_worker.providers.vertex.AnthropicVertex")
+
+        VertexProvider(VertexConfig(project="mc-proj", region="global", max_attempts=3))
+
+        assert fake_vertex.call_args.kwargs["max_retries"] == 2
+
     def test_passes_project_and_region_to_client(self, mocker):
         # Vertex routes requests using project_id/region; the client must receive
         # both from VertexConfig.

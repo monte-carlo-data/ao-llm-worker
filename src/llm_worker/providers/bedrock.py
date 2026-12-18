@@ -24,10 +24,9 @@ from botocore.config import Config
 from botocore.exceptions import (
     ClientError,
     ConnectionClosedError,
-    ConnectTimeoutError,
-    EndpointConnectionError,
     ReadTimeoutError,
 )
+from botocore.exceptions import ConnectionError as BotocoreConnectionError
 
 from llm_worker.config import DEFAULT_MAX_WORKERS, BedrockConfig
 from llm_worker.contract import ContractRequest, resolve_model_ref
@@ -61,9 +60,17 @@ THROTTLE_ERROR_CODES = {
     "ThrottlingException",
 }
 
+# HTTP statuses botocore's legacy mode retries whatever the error code. The
+# client makes one attempt by default, so the executor retries them instead:
+# server errors as retries, and too-many-requests and limit-exceeded as
+# throttles.
+RETRYABLE_HTTP_STATUSES = frozenset({500, 502, 503, 504})
+THROTTLE_HTTP_STATUSES = frozenset({429, 509})
+
+# The errors botocore's legacy mode retries. BotocoreConnectionError covers
+# endpoint, connect-timeout, TLS and proxy failures.
 RETRYABLE_TRANSPORT_ERRORS = (
-    EndpointConnectionError,
-    ConnectTimeoutError,
+    BotocoreConnectionError,
     ReadTimeoutError,
     ConnectionClosedError,
 )
@@ -77,7 +84,6 @@ _PROFILE_ARN_ERROR_CODES = {"ResourceNotFoundException"}
 _PROFILE_ARN_COOLDOWN_SECONDS = 300
 
 # botocore's default read timeout is 60s, and thinking makes replies longer.
-# botocore keeps its own retries, which absorb throttling inside each executor attempt.
 BEDROCK_READ_TIMEOUT_SECONDS = 120
 
 
@@ -89,12 +95,19 @@ def _is_profile_arn_error(exc: ClientError) -> bool:
     return _error_code(exc) in _PROFILE_ARN_ERROR_CODES
 
 
+def _http_status(exc: ClientError) -> int | None:
+    return exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+
+
 def _is_retryable(exc: BaseException) -> bool:
     if isinstance(exc, ClientError):
         error_code = _error_code(exc)
         if error_code in NON_RETRYABLE_ERROR_CODES:
             return False
-        return error_code in RETRYABLE_ERROR_CODES
+        return (
+            error_code in RETRYABLE_ERROR_CODES
+            or _http_status(exc) in RETRYABLE_HTTP_STATUSES
+        )
     return isinstance(exc, RETRYABLE_TRANSPORT_ERRORS)
 
 
@@ -114,6 +127,12 @@ class BedrockProvider(LLMProvider):
             region_name=config.region,
             config=Config(
                 read_timeout=BEDROCK_READ_TIMEOUT_SECONDS,
+                # Set here, so botocore's AWS_MAX_ATTEMPTS and AWS_RETRY_MODE
+                # don't apply.
+                retries={
+                    "mode": "legacy",
+                    "total_max_attempts": config.max_attempts,
+                },
                 # One connection per worker thread; botocore's default is 10.
                 max_pool_connections=max_pool_connections,
             ),
@@ -192,6 +211,13 @@ class BedrockProvider(LLMProvider):
                 return ErrorDisposition.THROTTLED
         if _is_retryable(exc):
             return ErrorDisposition.RETRY
+        # After the code checks, so ModelNotReadyException, a 429, keeps its retry.
+        if (
+            isinstance(exc, ClientError)
+            and _error_code(exc) not in NON_RETRYABLE_ERROR_CODES
+            and _http_status(exc) in THROTTLE_HTTP_STATUSES
+        ):
+            return ErrorDisposition.THROTTLED
         return ErrorDisposition.FAIL_ROW
 
     def response_request_id(self, raw_response: object) -> str | None:
@@ -200,6 +226,16 @@ class BedrockProvider(LLMProvider):
     def error_request_id(self, exc: BaseException) -> str | None:
         if isinstance(exc, ClientError):
             return _request_id(exc.response)
+        return None
+
+    def response_retry_attempts(self, raw_response: object) -> int | None:
+        if isinstance(raw_response, dict):
+            return _retry_attempts(raw_response)
+        return None
+
+    def error_retry_attempts(self, exc: BaseException) -> int | None:
+        if isinstance(exc, ClientError):
+            return _retry_attempts(exc.response)
         return None
 
     def error_code(self, exc: BaseException) -> str:
@@ -212,6 +248,13 @@ class BedrockProvider(LLMProvider):
 
 def _request_id(response) -> str | None:
     return response.get("ResponseMetadata", {}).get("RequestId") or None
+
+
+def _retry_attempts(response) -> int | None:
+    # botocore counts the retries it made inside the call: 0 when the first
+    # attempt answered.
+    attempts = response.get("ResponseMetadata", {}).get("RetryAttempts")
+    return attempts if isinstance(attempts, int) else None
 
 
 def _is_temperature_rejection(exc: ClientError) -> bool:
