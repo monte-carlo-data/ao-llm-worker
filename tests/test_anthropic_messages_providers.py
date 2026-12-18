@@ -359,6 +359,34 @@ class TestClassifyError:
         error = _sdk_status_error(client, 400, headers={"x-should-retry": "true"})
         assert provider.classify_error(error) == ErrorDisposition.RETRY
 
+    # An auth error stops the batch, even if it asks to be retried.
+    @pytest.mark.parametrize("client", ["vertex", "base"])
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_auth_error_aborts_batch_despite_should_retry(
+        self, backend, mocker, client, status
+    ):
+        provider = backend.make(mocker.Mock())
+        error = _sdk_status_error(client, status, headers={"x-should-retry": "true"})
+        assert provider.classify_error(error) == ErrorDisposition.ABORT_BATCH
+
+    # The SDK wouldn't retry these either.
+    @pytest.mark.parametrize("client", ["vertex", "base"])
+    @pytest.mark.parametrize("status", [408, 409])
+    def test_should_not_retry_header_fails_row(self, backend, mocker, client, status):
+        provider = backend.make(mocker.Mock())
+        error = _sdk_status_error(client, status, headers={"x-should-retry": "false"})
+        assert provider.classify_error(error) == ErrorDisposition.FAIL_ROW
+
+    # The worker retried server errors before it made one attempt, whatever
+    # the header said.
+    @pytest.mark.parametrize("client", ["vertex", "base"])
+    def test_server_error_retries_despite_should_not_retry(
+        self, backend, mocker, client
+    ):
+        provider = backend.make(mocker.Mock())
+        error = _sdk_status_error(client, 500, headers={"x-should-retry": "false"})
+        assert provider.classify_error(error) == ErrorDisposition.RETRY
+
     def test_timeout_retries(self, backend, mocker):
         provider = backend.make(mocker.Mock())
         request = httpx.Request("POST", "https://anthropic.example.com")

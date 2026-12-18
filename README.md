@@ -156,8 +156,9 @@ and the ARN is skipped for 300 seconds before being tried again.
 ### Throttling
 
 A throttled call doesn't fail its row. Throttles are Bedrock's
-`ThrottlingException` and, on Vertex and Foundry, 429 (rate limit) and 529
-(overloaded).
+`ThrottlingException` and any other Bedrock 429 or 509 (except
+`ModelNotReadyException`, which is retried), and, on Vertex and Foundry, 429
+(rate limit) and 529 (overloaded).
 
 By default every provider's client makes one attempt per call, so a throttle
 reaches the worker as soon as the provider sends it. An SDK that retried the
@@ -201,7 +202,8 @@ Other transient errors, such as 5xx responses (including Vertex 503 and 504),
 timeouts and connection errors, are retried up to `RETRY_MAX_ATTEMPTS` and then
 fail the row. On Vertex and Foundry, 408 and 409 responses and any response
 with `x-should-retry: true` are retried too, as the Anthropic SDK would have
-retried them.
+retried them; a 408 or 409 with `x-should-retry: false` is not. An
+authentication or permission error stops the batch, whatever the header says.
 
 The worker logs `llm_throttle_pause` when a model pauses and `row_deferred` for
 each deferred row. A turn that deferred rows logs `batch_deferred` instead of

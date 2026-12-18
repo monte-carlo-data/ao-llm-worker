@@ -61,8 +61,11 @@ THROTTLE_ERROR_CODES = {
 }
 
 # HTTP statuses botocore's legacy mode retries whatever the error code. The
-# client makes one attempt by default, so the executor retries them instead.
+# client makes one attempt by default, so the executor retries them instead:
+# server errors as retries, and too-many-requests and limit-exceeded as
+# throttles.
 RETRYABLE_HTTP_STATUSES = frozenset({500, 502, 503, 504})
+THROTTLE_HTTP_STATUSES = frozenset({429, 509})
 
 # The errors botocore's legacy mode retries. BotocoreConnectionError covers
 # endpoint, connect-timeout, TLS and proxy failures.
@@ -92,13 +95,19 @@ def _is_profile_arn_error(exc: ClientError) -> bool:
     return _error_code(exc) in _PROFILE_ARN_ERROR_CODES
 
 
+def _http_status(exc: ClientError) -> int | None:
+    return exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+
+
 def _is_retryable(exc: BaseException) -> bool:
     if isinstance(exc, ClientError):
         error_code = _error_code(exc)
         if error_code in NON_RETRYABLE_ERROR_CODES:
             return False
-        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-        return error_code in RETRYABLE_ERROR_CODES or status in RETRYABLE_HTTP_STATUSES
+        return (
+            error_code in RETRYABLE_ERROR_CODES
+            or _http_status(exc) in RETRYABLE_HTTP_STATUSES
+        )
     return isinstance(exc, RETRYABLE_TRANSPORT_ERRORS)
 
 
@@ -202,6 +211,13 @@ class BedrockProvider(LLMProvider):
                 return ErrorDisposition.THROTTLED
         if _is_retryable(exc):
             return ErrorDisposition.RETRY
+        # After the code checks, so ModelNotReadyException, a 429, keeps its retry.
+        if (
+            isinstance(exc, ClientError)
+            and _error_code(exc) not in NON_RETRYABLE_ERROR_CODES
+            and _http_status(exc) in THROTTLE_HTTP_STATUSES
+        ):
+            return ErrorDisposition.THROTTLED
         return ErrorDisposition.FAIL_ROW
 
     def response_request_id(self, raw_response: object) -> str | None:

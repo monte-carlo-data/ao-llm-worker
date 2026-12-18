@@ -557,6 +557,21 @@ class TestClassifyError:
         exc = _client_error("ValidationException", status=500)
         assert provider.classify_error(exc) == ErrorDisposition.FAIL_ROW
 
+    # botocore's legacy mode would retry these by status, whatever the code.
+    @pytest.mark.parametrize(
+        ("code", "status"),
+        [("TooManyRequestsException", 429), ("", 429), ("", 509)],
+    )
+    def test_throttle_status_is_throttled_whatever_the_code(self, mocker, code, status):
+        provider = _provider(mocker.Mock())
+        exc = _client_error(code, status=status)
+        assert provider.classify_error(exc) == ErrorDisposition.THROTTLED
+
+    def test_model_not_ready_retries_despite_throttle_status(self, mocker):
+        provider = _provider(mocker.Mock())
+        exc = _client_error("ModelNotReadyException", status=429)
+        assert provider.classify_error(exc) == ErrorDisposition.RETRY
+
     def test_unknown_code_with_client_error_status_fails_row(self, mocker):
         provider = _provider(mocker.Mock())
         exc = _client_error("SomethingElse", status=400)
