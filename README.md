@@ -145,12 +145,7 @@ throttle reaches the worker's per-model pause at once (see
 With more, botocore retries throttles and transient errors inside the call
 first. The worker sets botocore's retry mode and attempts itself, so botocore's
 `AWS_MAX_ATTEMPTS` and `AWS_RETRY_MODE` don't apply. Its connection pool holds
-`MAX_WORKERS` connections, one per worker thread. A pooled connection that
-Bedrock closed while it sat idle fails the call at once. The worker logs
-`bedrock_connection_closed` and retries the call straight away, until it gets a
-live connection. After a long idle every pooled connection may be closed, so it
-makes up to `MAX_WORKERS` + 1 attempts, enough to reach a new connection, and
-leaves a failure after that to its own retries.
+`MAX_WORKERS` connections, one per worker thread.
 
 On the `bedrock` provider, a `converse()` call resolves through a
 cost-attribution inference profile ARN when `BEDROCK_INFERENCE_PROFILES` maps

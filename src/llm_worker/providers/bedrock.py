@@ -128,7 +128,6 @@ class BedrockProvider(LLMProvider):
                 max_pool_connections=max_pool_connections,
             ),
         )
-        self._max_pool_connections = max_pool_connections
         self._inference_profiles = config.inference_profiles
         self._profile_invalid_since: dict[str, float] = {}
         self._unmapped_models_warned: set[str] = set()
@@ -183,11 +182,10 @@ class BedrockProvider(LLMProvider):
         # state so it isn't lost when resolution flips between ARN/bare id.
         return self._complete_with_temperature_fallback(
             model,
-            call=lambda include_temperature: self._converse_on_open_connection(
-                model,
-                _build_converse_kwargs(
+            call=lambda include_temperature: self._client.converse(
+                **_build_converse_kwargs(
                     request, resolved_model, include_temperature=include_temperature
-                ),
+                )
             ),
             exception_type=ClientError,
             is_rejection=_is_temperature_rejection,
@@ -195,19 +193,6 @@ class BedrockProvider(LLMProvider):
             omit_temperature=omits_temperature(request),
             resolved_model=resolved_model,
         )
-
-    def _converse_on_open_connection(self, model: str, kwargs: dict):
-        # A pooled connection the endpoint closed while it sat idle fails at
-        # once, before the request reaches the model. Retry without backoff, as
-        # botocore would with more attempts. After a long idle the whole pool
-        # can be dead; each closed connection leaves the pool, so pool size + 1
-        # attempts reach a new one. The executor handles a failure after that.
-        for _ in range(self._max_pool_connections):
-            try:
-                return self._client.converse(**kwargs)
-            except ConnectionClosedError:
-                logger.info("bedrock_connection_closed", extra={"model_id": model})
-        return self._client.converse(**kwargs)
 
     def classify_error(self, exc: BaseException) -> ErrorDisposition:
         if isinstance(exc, ClientError):
