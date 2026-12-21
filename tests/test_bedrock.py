@@ -2,7 +2,12 @@ import json
 import time
 
 import pytest
-from botocore.exceptions import ClientError, EndpointConnectionError
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    ProxyConnectionError,
+    SSLError,
+)
 
 from llm_worker.config import BedrockConfig
 from llm_worker.contract import ContractRequest, OutputFormat, Tool
@@ -67,8 +72,11 @@ def _tool_response(tool_input=None):
     }
 
 
-def _client_error(code, message="error"):
-    return ClientError({"Error": {"Code": code, "Message": message}}, "Converse")
+def _client_error(code, message="error", status=None):
+    response: dict = {"Error": {"Code": code, "Message": message}}
+    if status is not None:
+        response["ResponseMetadata"] = {"HTTPStatusCode": status}
+    return ClientError(response, "Converse")
 
 
 class TestBuildConverseKwargs:
@@ -536,9 +544,57 @@ class TestClassifyError:
         provider = _provider(mocker.Mock())
         assert provider.classify_error(_client_error(code)) == ErrorDisposition.FAIL_ROW
 
+    # botocore's legacy mode would retry these by status; with one attempt,
+    # the executor does.
+    @pytest.mark.parametrize("status", [500, 502, 503, 504])
+    def test_server_error_status_retries_whatever_the_code(self, mocker, status):
+        provider = _provider(mocker.Mock())
+        exc = _client_error("BadGateway", status=status)
+        assert provider.classify_error(exc) == ErrorDisposition.RETRY
+
+    def test_non_retryable_code_fails_row_despite_server_error_status(self, mocker):
+        provider = _provider(mocker.Mock())
+        exc = _client_error("ValidationException", status=500)
+        assert provider.classify_error(exc) == ErrorDisposition.FAIL_ROW
+
+    # botocore's legacy mode would retry these by status, whatever the code.
+    @pytest.mark.parametrize(
+        ("code", "status"),
+        [("TooManyRequestsException", 429), ("", 429), ("", 509)],
+    )
+    def test_throttle_status_is_throttled_whatever_the_code(self, mocker, code, status):
+        provider = _provider(mocker.Mock())
+        exc = _client_error(code, status=status)
+        assert provider.classify_error(exc) == ErrorDisposition.THROTTLED
+
+    def test_model_not_ready_retries_despite_throttle_status(self, mocker):
+        provider = _provider(mocker.Mock())
+        exc = _client_error("ModelNotReadyException", status=429)
+        assert provider.classify_error(exc) == ErrorDisposition.RETRY
+
+    def test_unknown_code_with_client_error_status_fails_row(self, mocker):
+        provider = _provider(mocker.Mock())
+        exc = _client_error("SomethingElse", status=400)
+        assert provider.classify_error(exc) == ErrorDisposition.FAIL_ROW
+
     def test_transport_error_retries(self, mocker):
         provider = _provider(mocker.Mock())
         exc = EndpointConnectionError(endpoint_url="https://bedrock.example.com")
+        assert provider.classify_error(exc) == ErrorDisposition.RETRY
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            SSLError(
+                endpoint_url="https://bedrock.example.com", error=Exception("eof")
+            ),
+            ProxyConnectionError(
+                proxy_url="https://proxy.example.com", error=Exception("reset")
+            ),
+        ],
+    )
+    def test_tls_and_proxy_errors_retry(self, mocker, exc):
+        provider = _provider(mocker.Mock())
         assert provider.classify_error(exc) == ErrorDisposition.RETRY
 
     def test_generic_exception_fails_row(self, mocker):
@@ -571,6 +627,43 @@ class TestRequestId:
 
         assert provider.error_request_id(_client_error("ValidationException")) is None
         assert provider.error_request_id(ValueError("bad")) is None
+
+
+class TestRetryAttempts:
+    def test_from_a_response(self, mocker):
+        response = {**_text_response(), "ResponseMetadata": {"RetryAttempts": 2}}
+
+        assert _provider(mocker.Mock()).response_retry_attempts(response) == 2
+
+    def test_zero_when_the_first_attempt_answered(self, mocker):
+        response = {**_text_response(), "ResponseMetadata": {"RetryAttempts": 0}}
+
+        assert _provider(mocker.Mock()).response_retry_attempts(response) == 0
+
+    def test_none_when_the_response_has_none(self, mocker):
+        provider = _provider(mocker.Mock())
+
+        assert provider.response_retry_attempts(_text_response()) is None
+        assert provider.response_retry_attempts(mocker.Mock()) is None
+
+    def test_from_a_client_error(self, mocker):
+        error = ClientError(
+            {
+                "Error": {"Code": "ThrottlingException", "Message": "slow down"},
+                "ResponseMetadata": {"RetryAttempts": 4},
+            },
+            "Converse",
+        )
+
+        assert _provider(mocker.Mock()).error_retry_attempts(error) == 4
+
+    def test_none_for_an_error_without_one(self, mocker):
+        provider = _provider(mocker.Mock())
+
+        assert (
+            provider.error_retry_attempts(_client_error("ThrottlingException")) is None
+        )
+        assert provider.error_retry_attempts(ValueError("bad")) is None
 
 
 class TestErrorCode:
@@ -738,15 +831,23 @@ class TestRequestProfiles:
         assert output["stop_reason"] == "content_filtered"
 
 
-def test_client_waits_120_seconds_and_keeps_botocore_retries(mocker):
+def test_client_waits_120_seconds_and_makes_one_attempt(mocker):
     boto_client = mocker.patch("llm_worker.providers.bedrock.boto3.client")
 
     BedrockProvider(BedrockConfig(region="us-east-1", inference_profiles={}))
 
     config = boto_client.call_args.kwargs["config"]
     assert config.read_timeout >= 120
-    # botocore's retries absorb throttling for every Bedrock model.
-    assert config.retries is None
+    assert config.retries == {"mode": "legacy", "total_max_attempts": 1}
+
+
+def test_client_makes_the_configured_attempts(mocker):
+    boto_client = mocker.patch("llm_worker.providers.bedrock.boto3.client")
+
+    BedrockProvider(BedrockConfig(region="us-east-1", max_attempts=5))
+
+    config = boto_client.call_args.kwargs["config"]
+    assert config.retries == {"mode": "legacy", "total_max_attempts": 5}
 
 
 def test_client_pool_matches_max_pool_connections(mocker):

@@ -217,7 +217,7 @@ class TestTemperatureFallback:
         assert client.messages.create.call_count == 1
 
 
-def _sdk_status_error(client, status):
+def _sdk_status_error(client, status, headers=None):
     """The error the SDK client itself raises for an HTTP status."""
     if client == "vertex":
         sdk = anthropic.AnthropicVertex(
@@ -226,7 +226,7 @@ def _sdk_status_error(client, status):
     else:
         sdk = anthropic.Anthropic(api_key="k")
     request = httpx.Request("POST", "https://anthropic.example.com")
-    response = httpx.Response(status, request=request)
+    response = httpx.Response(status, request=request, headers=headers)
     return sdk._make_status_error("err", body=None, response=response)
 
 
@@ -278,6 +278,7 @@ class TestRequestIdInCallLog:
         (record,) = _llm_call_records(caplog)
         assert record.outcome == "success"
         assert record.request_id == "req_011"
+        assert not hasattr(record, "sdk_retry_attempts")
 
     def test_error_logs_the_status_error_request_id(self, backend, mocker, caplog):
         request = httpx.Request("POST", "https://anthropic.example.com")
@@ -297,6 +298,7 @@ class TestRequestIdInCallLog:
         (record,) = _llm_call_records(caplog)
         assert record.outcome == "error"
         assert record.request_id == "req_022"
+        assert not hasattr(record, "sdk_retry_attempts")
 
 
 class TestErrorCode:
@@ -338,6 +340,9 @@ class TestClassifyError:
         [
             (429, ErrorDisposition.THROTTLED),
             (529, ErrorDisposition.THROTTLED),
+            # The SDK would retry these itself; with one attempt, the executor does.
+            (408, ErrorDisposition.RETRY),
+            (409, ErrorDisposition.RETRY),
             (500, ErrorDisposition.RETRY),
             (503, ErrorDisposition.RETRY),
             (504, ErrorDisposition.RETRY),
@@ -346,6 +351,41 @@ class TestClassifyError:
     def test_sdk_status_errors(self, backend, mocker, client, status, disposition):
         provider = backend.make(mocker.Mock())
         assert provider.classify_error(_sdk_status_error(client, status)) == disposition
+
+    # The SDK would retry this itself; with one attempt, the executor does.
+    @pytest.mark.parametrize("client", ["vertex", "base"])
+    def test_should_retry_header_retries(self, backend, mocker, client):
+        provider = backend.make(mocker.Mock())
+        error = _sdk_status_error(client, 400, headers={"x-should-retry": "true"})
+        assert provider.classify_error(error) == ErrorDisposition.RETRY
+
+    # An auth error stops the batch, even if it asks to be retried.
+    @pytest.mark.parametrize("client", ["vertex", "base"])
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_auth_error_aborts_batch_despite_should_retry(
+        self, backend, mocker, client, status
+    ):
+        provider = backend.make(mocker.Mock())
+        error = _sdk_status_error(client, status, headers={"x-should-retry": "true"})
+        assert provider.classify_error(error) == ErrorDisposition.ABORT_BATCH
+
+    # The SDK wouldn't retry these either.
+    @pytest.mark.parametrize("client", ["vertex", "base"])
+    @pytest.mark.parametrize("status", [408, 409])
+    def test_should_not_retry_header_fails_row(self, backend, mocker, client, status):
+        provider = backend.make(mocker.Mock())
+        error = _sdk_status_error(client, status, headers={"x-should-retry": "false"})
+        assert provider.classify_error(error) == ErrorDisposition.FAIL_ROW
+
+    # The worker retried server errors before it made one attempt, whatever
+    # the header said.
+    @pytest.mark.parametrize("client", ["vertex", "base"])
+    def test_server_error_retries_despite_should_not_retry(
+        self, backend, mocker, client
+    ):
+        provider = backend.make(mocker.Mock())
+        error = _sdk_status_error(client, 500, headers={"x-should-retry": "false"})
+        assert provider.classify_error(error) == ErrorDisposition.RETRY
 
     def test_timeout_retries(self, backend, mocker):
         provider = backend.make(mocker.Mock())

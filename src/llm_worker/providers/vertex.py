@@ -23,6 +23,8 @@ class VertexProvider(AnthropicMessagesProvider):
                 project_id=config.project,
                 region=config.region,
                 timeout=config.timeout,
+                # The SDK counts retries, not attempts.
+                max_retries=config.max_attempts - 1,
             )
         )
         self.infrastructure_names = (config.project,)

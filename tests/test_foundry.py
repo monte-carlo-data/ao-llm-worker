@@ -24,6 +24,28 @@ class TestBuildClient:
 
         assert fake_foundry.call_args.kwargs["timeout"] == 90.0
 
+    def test_makes_one_attempt_by_default(self, mocker):
+        fake_foundry = mocker.patch("llm_worker.providers.foundry.AnthropicFoundry")
+        mocker.patch("azure.identity.DefaultAzureCredential")
+        mocker.patch(
+            "azure.identity.get_bearer_token_provider", return_value=lambda: "token"
+        )
+
+        FoundryProvider(FoundryConfig(resource="mc-foundry"))
+
+        assert fake_foundry.call_args.kwargs["max_retries"] == 0
+
+    def test_makes_the_configured_attempts(self, mocker):
+        fake_foundry = mocker.patch("llm_worker.providers.foundry.AnthropicFoundry")
+        mocker.patch("azure.identity.DefaultAzureCredential")
+        mocker.patch(
+            "azure.identity.get_bearer_token_provider", return_value=lambda: "token"
+        )
+
+        FoundryProvider(FoundryConfig(resource="mc-foundry", max_attempts=3))
+
+        assert fake_foundry.call_args.kwargs["max_retries"] == 2
+
     def test_passes_resource_and_token_provider_to_client(self, mocker):
         # Foundry builds its endpoint from `resource` and authenticates via a
         # bearer-token provider (Entra ID); the client must receive both.

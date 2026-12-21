@@ -172,6 +172,11 @@ class LLMProvider(ABC):
         infrastructure, so it's never logged as is or stored unredacted."""
         return None
 
+    def error_retry_attempts(self, exc: BaseException) -> int | None:
+        """How many times the SDK retried a failed call inside it, when ``exc``
+        says."""
+        return None
+
     def _complete_with_temperature_fallback(
         self,
         model: str,
@@ -223,6 +228,11 @@ class LLMProvider(ABC):
         """The backend's id for a successful call, read from its raw response."""
         return None
 
+    def response_retry_attempts(self, raw_response: object) -> int | None:
+        """How many times the SDK retried a successful call inside it, read from
+        its raw response."""
+        return None
+
     def _attributed_call(
         self,
         model: str,
@@ -235,7 +245,8 @@ class LLMProvider(ABC):
         Never the request or response content.
 
         The SDK's own retries happen inside the call, so the line carries the
-        last attempt's request id, and its duration spans every attempt.
+        last attempt's request id, and its duration spans every attempt. When
+        the SDK reports how many retries it made, the line carries that too.
         """
         started = time.monotonic()
         try:
@@ -248,6 +259,7 @@ class LLMProvider(ABC):
                 started,
                 outcome="error",
                 request_id=self.error_request_id(exc),
+                retry_attempts=self.error_retry_attempts(exc),
                 error_code=self.error_code(exc),
             )
             raise
@@ -258,6 +270,7 @@ class LLMProvider(ABC):
             started,
             outcome="success",
             request_id=self.response_request_id(raw_response),
+            retry_attempts=self.response_retry_attempts(raw_response),
         )
         return raw_response
 
@@ -270,6 +283,7 @@ class LLMProvider(ABC):
         *,
         outcome: str,
         request_id: str | None,
+        retry_attempts: int | None = None,
         error_code: str | None = None,
     ) -> None:
         fields: dict[str, object] = {
@@ -282,6 +296,8 @@ class LLMProvider(ABC):
         }
         if resolved_model is not None and resolved_model != model:
             fields["resolved_model"] = resolved_model
+        if retry_attempts is not None:
+            fields["sdk_retry_attempts"] = retry_attempts
         if error_code is not None:
             fields["error_code"] = error_code
         logger.info("llm_call", extra=fields)
