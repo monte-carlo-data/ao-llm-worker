@@ -28,3 +28,10 @@ class VertexProvider(AnthropicMessagesProvider):
             )
         )
         self.infrastructure_names = (config.project,)
+
+    def credential_error_message(self, exc: BaseException) -> str | None:
+        # google-auth raises before the request is built: no ADC, or the
+        # metadata server refused or failed to give a token.
+        from google.auth.exceptions import GoogleAuthError
+
+        return str(exc) if isinstance(exc, GoogleAuthError) else None

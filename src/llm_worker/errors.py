@@ -1,15 +1,16 @@
-"""Classifies exceptions (fatal, transient) and describes them for logs.
+"""Classifies exceptions (fatal, transient), describes them for logs, and redacts
+provider messages stored on rows.
 
 The descriptions leave out the exception's content.
 
 An exception's message can echo prompt text, model output, or SQL with row data,
 so logs name an exception by its type and, for a ClickHouse server error, its
-numeric code. The one exception is a provider's access error, whose message is
-about the worker's own credentials (see the executor).
+numeric code. The exceptions are a provider's access or configuration error, and a
+failure to get the worker's credentials, whose messages the executor logs whole.
 
-A provider's message is about the request, so it belongs in the tenant's own
-``llm_results.error``, but it can also carry the worker's infrastructure: ARNs,
-account IDs, endpoints, cloud project paths. :func:`redact_infrastructure`
+When a provider says a row's request was invalid, its message is stored in the
+tenant's own ``llm_results.error``, but it can carry the worker's infrastructure:
+ARNs, account IDs, endpoints, cloud project paths. :func:`redact_infrastructure`
 removes those before it's stored.
 """
 
@@ -25,12 +26,19 @@ MAX_PUBLIC_MESSAGE_LENGTH = 500
 
 # Applied in order: ARNs and URLs first, since they contain the later patterns.
 _REDACTIONS = (
-    # Plain or URL-encoded (botocore puts the model id in the endpoint URL).
-    (re.compile(r"arn(?::|%3A)aws[\w-]*(?::|%3A)[^\s\"'`()<>\[\]{}]*", re.I), "<arn>"),
+    # Plain, URL-encoded (botocore puts the model id in the endpoint URL), or
+    # double-encoded (a signature error's canonical request).
+    (
+        re.compile(
+            r"arn(?::|%3A|%253A)aws[\w-]*(?::|%3A|%253A)[^\s\"'`()<>\[\]{}]*", re.I
+        ),
+        "<arn>",
+    ),
     (re.compile(r"https?://[^\s\"'`()<>\[\]{}]+", re.I), "<url>"),
     (
         re.compile(
-            r"[\w.-]+\.(?:amazonaws\.com|googleapis\.com|azure\.com|azure\.net)\b",
+            r"[\w.-]+\.(?:amazonaws\.com|googleapis\.com|azure\.com|azure\.net"
+            r"|azure\.us|azure\.cn|svc\.id\.goog)\b",
             re.I,
         ),
         "<host>",
@@ -41,11 +49,16 @@ _REDACTIONS = (
         re.compile(r"(\bproject(?:[ _-]?(?:number|id))?[\s:=`'\"]+)\d{6,}", re.I),
         r"\1<redacted>",
     ),
-    # GCP project and Azure resource ids.
+    # GCP project and Azure resource ids, in any case.
     (
-        re.compile(r"\b(projects|subscriptions|resourceGroups|accounts)/[^/\s\"'`]+"),
+        re.compile(
+            r"\b(projects|subscriptions|resourceGroups|accounts)/[^/\s\"'`]+", re.I
+        ),
         r"\1/<redacted>",
     ),
+    # AWS access key ids. Before the account-id rule, which would take a 12-digit
+    # run inside one.
+    (re.compile(r"\b(?:AKIA|ASIA|AROA|AIDA)[A-Z0-9]{16}\b"), "<access-key-id>"),
     (re.compile(r"(?<!\d)\d{12}(?!\d)"), "<account-id>"),
 )
 
@@ -106,12 +119,23 @@ def redact_infrastructure(message: str, names: Iterable[str] = ()) -> str:
     :data:`MAX_PUBLIC_MESSAGE_LENGTH`.
 
     ``names`` are identifiers from the worker's config, such as its GCP project or
-    Azure resource, removed wherever they appear, in any case.
+    Azure resource, removed in any case wherever one stands as a whole name (not
+    inside a longer name or word), after the patterns. A name that is itself an
+    ordinary word, such as ``prompt``, is removed wherever that word appears.
     """
-    for name in sorted(filter(None, names), key=len, reverse=True):
-        message = re.sub(re.escape(name), "<redacted>", message, flags=re.I)
     for pattern, replacement in _REDACTIONS:
         message = pattern.sub(replacement, message)
+    for name in sorted(filter(None, names), key=len, reverse=True):
+        message = re.sub(
+            # A percent-encoded separator (%2F, %3A, or double-encoded %252F)
+            # ends in an alphanumeric, so it counts as a boundary too.
+            r"(?:(?<=2F)|(?<=3A)|(?<![A-Za-z0-9-]))"
+            + re.escape(name)
+            + r"(?![A-Za-z0-9-])",
+            "<redacted>",
+            message,
+            flags=re.I,
+        )
     if len(message) > MAX_PUBLIC_MESSAGE_LENGTH:
         message = message[: MAX_PUBLIC_MESSAGE_LENGTH - 3] + "..."
     return message

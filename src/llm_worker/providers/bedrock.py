@@ -24,6 +24,8 @@ from botocore.config import Config
 from botocore.exceptions import (
     ClientError,
     ConnectionClosedError,
+    CredentialRetrievalError,
+    NoCredentialsError,
     ParamValidationError,
     ReadTimeoutError,
 )
@@ -90,6 +92,42 @@ BEDROCK_READ_TIMEOUT_SECONDS = 120
 
 def _error_code(exc: ClientError) -> str:
     return exc.response.get("Error", {}).get("Code", "")
+
+
+# Rejections of the worker's own credentials or signature, from Bedrock or, on
+# an IRSA install, from STS. A signature mismatch's message quotes the request
+# as signed, session token included, so none of these messages is stored. Some
+# arrive as HTTP 400, so the status alone doesn't catch them.
+_CREDENTIAL_ERROR_CODES = frozenset(
+    {
+        "InvalidSignatureException",
+        "SignatureDoesNotMatch",
+        "IncompleteSignatureException",
+        "ExpiredTokenException",
+        "UnrecognizedClientException",
+        "MissingAuthenticationTokenException",
+        "InvalidClientTokenId",
+        "AccessDenied",
+        "InvalidIdentityToken",
+    }
+)
+_CREDENTIAL_ERROR_STATUSES = frozenset({401, 403})
+
+# STS's call for the worker's web identity (IRSA).
+_WEB_IDENTITY_OPERATION = "AssumeRoleWithWebIdentity"
+
+
+def _is_credential_error(exc: ClientError) -> bool:
+    # Raised while getting credentials (STS, on an IRSA install), not by Bedrock.
+    if exc.operation_name != "Converse":
+        return True
+    code = _error_code(exc)
+    if code == "AccessDeniedException":
+        return False
+    return (
+        code in _CREDENTIAL_ERROR_CODES
+        or _http_status(exc) in _CREDENTIAL_ERROR_STATUSES
+    )
 
 
 def _is_profile_arn_error(exc: ClientError) -> bool:
@@ -231,10 +269,40 @@ class BedrockProvider(LLMProvider):
 
     def error_message(self, exc: BaseException) -> str | None:
         if isinstance(exc, ClientError):
+            if _is_credential_error(exc):
+                return ""
             return str(exc.response.get("Error", {}).get("Message", ""))
         # botocore checks the request against Bedrock's schema before sending it.
         if isinstance(exc, ParamValidationError):
             return str(exc)
+        return None
+
+    def message_describes_request(self, exc: BaseException) -> bool:
+        if isinstance(exc, ParamValidationError):
+            return True
+        return (
+            isinstance(exc, ClientError)
+            and _error_code(exc) == "ValidationException"
+            and not _is_credential_error(exc)
+        )
+
+    def message_describes_configuration(self, exc: BaseException) -> bool:
+        return (
+            isinstance(exc, ClientError)
+            and _error_code(exc) == "ResourceNotFoundException"
+            and not _is_credential_error(exc)
+        )
+
+    def credential_error_message(self, exc: BaseException) -> str | None:
+        if isinstance(exc, (NoCredentialsError, CredentialRetrievalError)):
+            return str(exc)
+        # STS refusing the worker's web identity (IRSA). The call is unsigned, so
+        # its message can't quote a session token.
+        if (
+            isinstance(exc, ClientError)
+            and exc.operation_name == _WEB_IDENTITY_OPERATION
+        ):
+            return str(exc.response.get("Error", {}).get("Message", ""))
         return None
 
     def response_retry_attempts(self, raw_response: object) -> int | None:
