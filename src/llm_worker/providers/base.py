@@ -130,6 +130,10 @@ class LLMProvider(ABC):
     # monolith offers a model whose request needs one only when it's listed.
     capabilities: tuple[str, ...] = ()
 
+    # Identifiers from the provider's config, such as a GCP project, removed from
+    # any provider message the tenant can read.
+    infrastructure_names: tuple[str, ...] = ()
+
     def __init__(self) -> None:
         # Resolved model refs learned to reject a custom temperature. Per-model,
         # not process-wide: a single provider instance serves many models (it
@@ -160,6 +164,35 @@ class LLMProvider(ABC):
 
     def error_request_id(self, exc: BaseException) -> str | None:
         """The backend's id for a failed call, when ``exc`` carries one."""
+        return None
+
+    def error_message(self, exc: BaseException) -> str | None:
+        """The provider's message for ``exc``: the backend's, or a client-side
+        validation error's. ``""`` when ``exc`` is a provider error with no message
+        to keep, and None when it isn't a provider error at all, which the executor
+        reports as an internal error. The message may echo the request or name the
+        worker's infrastructure: the executor stores it on a row only when
+        :meth:`message_describes_request` says so, after
+        :func:`~llm_worker.errors.redact_infrastructure`, and logs it whole only
+        for an access error or a configuration error."""
+        return None
+
+    def message_describes_request(self, exc: BaseException) -> bool:
+        """Whether the provider says the request itself was invalid, such as a
+        prompt that's too long. Only then is the message, redacted, stored on the
+        row the tenant reads."""
+        return False
+
+    def message_describes_configuration(self, exc: BaseException) -> bool:
+        """Whether the provider says the model, deployment or endpoint the worker
+        asked for is missing or not enabled. The message then names the worker's
+        own setup: the executor logs it whole and stores a fixed hint instead."""
+        return False
+
+    def credential_error_message(self, exc: BaseException) -> str | None:
+        """The message of ``exc`` when it's a failure to get the worker's own
+        credentials before any request was sent, otherwise None. The executor
+        logs it and never stores it on a row."""
         return None
 
     def error_retry_attempts(self, exc: BaseException) -> int | None:

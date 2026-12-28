@@ -71,6 +71,45 @@ class AnthropicMessagesProvider(LLMProvider):
     def error_request_id(self, exc: BaseException) -> str | None:
         return exc.request_id if isinstance(exc, APIStatusError) else None
 
+    def error_message(self, exc: BaseException) -> str | None:
+        if not isinstance(exc, APIStatusError):
+            return None
+        # The backend's message, read from the body: the SDK's own message is the
+        # status and the raw body. A gateway may put the message at the top level.
+        # Any other body (HTML, plain text, none) gives an empty message, so the
+        # row keeps only the fixed text.
+        error = _error_object(exc)
+        if isinstance(error.get("message"), str):
+            return error["message"]
+        body = _body(exc)
+        if isinstance(body.get("message"), str):
+            return body["message"]
+        return ""
+
+    def message_describes_request(self, exc: BaseException) -> bool:
+        # Claude's own rejection of the request, at any status (a 413 carries it
+        # too), or Google's for a Google-shaped body.
+        if not isinstance(exc, APIStatusError):
+            return False
+        error = _error_object(exc)
+        return (
+            error.get("type") == "invalid_request_error"
+            or error.get("status") == "INVALID_ARGUMENT"
+        )
+
+    def message_describes_configuration(self, exc: BaseException) -> bool:
+        # A model, deployment or project that's missing or not enabled: Vertex
+        # answers with a Google-shaped NOT_FOUND or FAILED_PRECONDITION, Foundry
+        # with not_found_error (code DeploymentNotFound).
+        if not isinstance(exc, APIStatusError):
+            return False
+        error = _error_object(exc)
+        return (
+            exc.status_code == 404
+            or error.get("type") == "not_found_error"
+            or error.get("status") in _CONFIGURATION_STATUSES
+        )
+
     def classify_error(self, exc: BaseException) -> ErrorDisposition:
         # Classify server errors by status code: the clients map them to
         # different classes (the Vertex client raises InternalServerError for
@@ -103,6 +142,24 @@ class AnthropicMessagesProvider(LLMProvider):
 # Statuses below 500 that the SDK retries, besides 429 (a throttle): request
 # timeout and lock conflict.
 _RETRYABLE_STATUSES = frozenset({408, 409})
+
+# Google error statuses for a model or project the worker can't use.
+_CONFIGURATION_STATUSES = frozenset({"NOT_FOUND", "FAILED_PRECONDITION"})
+
+
+def _body(exc: APIStatusError) -> dict:
+    """The error's JSON body, or {} when it has none. A Google-shaped body may
+    come wrapped in a list."""
+    body = exc.body[0] if isinstance(exc.body, list) and exc.body else exc.body
+    return body if isinstance(body, dict) else {}
+
+
+def _error_object(exc: APIStatusError) -> dict:
+    """The body's ``error`` object: Claude's ``{type, message}``, Google's
+    ``{code, message, status}`` or Azure's ``{type, code, message}``; {} when the
+    body has none."""
+    error = _body(exc).get("error")
+    return error if isinstance(error, dict) else {}
 
 
 def _is_temperature_rejection(exc: BadRequestError) -> bool:

@@ -18,6 +18,14 @@ from llm_worker.providers.anthropic_messages import AnthropicMessagesProvider
 class FoundryProvider(AnthropicMessagesProvider):
     def __init__(self, config: FoundryConfig, client: AnthropicFoundry | None = None):
         super().__init__(client or self._build_client(config))
+        self.infrastructure_names = (config.resource,)
+
+    def credential_error_message(self, exc: BaseException) -> str | None:
+        # DefaultAzureCredential ends every failed chain with this class; its
+        # message lists each credential tried and why it failed.
+        from azure.core.exceptions import ClientAuthenticationError
+
+        return str(exc) if isinstance(exc, ClientAuthenticationError) else None
 
     @staticmethod
     def _build_client(config: FoundryConfig) -> AnthropicFoundry:

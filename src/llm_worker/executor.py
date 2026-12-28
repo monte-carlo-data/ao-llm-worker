@@ -27,7 +27,7 @@ from tenacity import (
 from llm_worker.call_context import CallContext, call_context
 from llm_worker.clickhouse import LLMInput, LLMResult
 from llm_worker.contract import ContractRequest, build_request, resolve_model_ref
-from llm_worker.errors import error_fields
+from llm_worker.errors import error_fields, redact_infrastructure
 from llm_worker.logging_setup import database_log_context
 from llm_worker.providers.base import ErrorDisposition, LLMProvider
 from llm_worker.throttle import ThrottleGate
@@ -39,6 +39,14 @@ logger = logging.getLogger(__name__)
 # signal on every platform, so SIGTERM could otherwise go unhandled until a row
 # finishes, which can be a retry backoff or a slow call.
 _FUTURES_WAIT_SLICE_SECONDS = 0.5
+
+# Stored on a row for a configuration error in place of the provider's message,
+# which names the worker's own setup. Vertex has been seen to answer a very
+# large request with the same not-found error, hence the second clause.
+CONFIGURATION_HINT = (
+    "the model, deployment or endpoint isn't available to the worker, "
+    "or the request is too large for the model"
+)
 
 
 class _Stopped(Exception):
@@ -129,6 +137,45 @@ class BatchExecutor:
         if exc is not None:
             fields["error_code"] = self._provider.error_code(exc)
         return fields
+
+    def _public_error(self, exc: BaseException, disposition: ErrorDisposition) -> str:
+        """The error stored on a failed row, which the tenant can read.
+
+        A fixed message for the kind of failure, the provider's error code and,
+        when there is one, its request id. A ``FAIL_ROW`` error adds the
+        provider's message, after :func:`redact_infrastructure`, only when the
+        provider says the request itself was invalid; a configuration error adds a
+        fixed hint instead, and its message is logged. An exception that isn't a
+        provider error (``error_message`` returns None) is reported as
+        ``Internal error`` with only its type. An access error's message names the
+        worker's credentials, so it's logged instead; an outage's is left out.
+        """
+        code = self._provider.error_code(exc)
+        request_id = self._provider.error_request_id(exc)
+        message = self._provider.error_message(exc)
+        if disposition == ErrorDisposition.ABORT_BATCH:
+            text = f"Provider denied access ({code})"
+        elif disposition == ErrorDisposition.RETRY:
+            attempts = self._retry_max_attempts
+            plural = "" if attempts == 1 else "s"
+            text = f"Provider unavailable after {attempts} attempt{plural} ({code})"
+        elif message is None:
+            # Not a provider error (error_message is None): name only its type.
+            return f"Internal error ({type(exc).__name__})"
+        else:
+            text = f"Provider rejected the request ({code})"
+        if request_id:
+            text += f", request id {request_id}"
+        if disposition != ErrorDisposition.FAIL_ROW:
+            return text
+        if message and self._provider.message_describes_request(exc):
+            redacted = redact_infrastructure(
+                message, self._provider.infrastructure_names
+            )
+            text += f": {redacted}"
+        elif self._provider.message_describes_configuration(exc):
+            text += f": {CONFIGURATION_HINT}"
+        return text
 
     def _interruptible_sleep(self, seconds: float) -> None:
         self._stop_event.wait(seconds)
@@ -379,6 +426,23 @@ class BatchExecutor:
                 return self._deferred(
                     input_row, DeferralReason.THROTTLED, self._provider.error_code(e)
                 )
+            log_fields = self._error_fields(e)
+            # An access error's message names the denied principal and resource,
+            # and a configuration error's the model, deployment or project the
+            # worker asked for, not prompt or output text: logged whole, as the row
+            # can't carry it.
+            provider_message = self._provider.error_message(e)
+            if provider_message and (
+                disposition == ErrorDisposition.ABORT_BATCH
+                or (
+                    disposition == ErrorDisposition.FAIL_ROW
+                    and self._provider.message_describes_configuration(e)
+                )
+            ):
+                log_fields["provider_message"] = provider_message
+            credential_message = self._provider.credential_error_message(e)
+            if credential_message:
+                log_fields["credential_message"] = credential_message
             if disposition == ErrorDisposition.ABORT_BATCH and abort_event:
                 logger.error(
                     "batch_aborted",
@@ -386,21 +450,28 @@ class BatchExecutor:
                         "row_id": str(input_row.row_id),
                         "batch_id": str(input_row.batch_id),
                         "model_id": input_row.model_id,
-                        **self._error_fields(e),
+                        **log_fields,
                     },
                 )
                 abort_event.set()
             else:
+                # An internal error's frames show where it happened; the
+                # formatter prints them without the exception's message.
+                internal = (
+                    disposition == ErrorDisposition.FAIL_ROW
+                    and provider_message is None
+                )
                 logger.error(
                     "row_failed",
-                    extra={"row_id": str(input_row.row_id), **self._error_fields(e)},
+                    extra={"row_id": str(input_row.row_id), **log_fields},
+                    exc_info=e if internal else None,
                 )
             return LLMResult(
                 batch_id=input_row.batch_id,
                 row_id=input_row.row_id,
                 response="",
                 status="failed",
-                error=str(e),
+                error=self._public_error(e, disposition),
             )
 
     def process_batch_iter(

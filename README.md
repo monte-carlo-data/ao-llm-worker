@@ -83,9 +83,16 @@ tenant carries `database`.
   botocore reports it: how many times botocore retried inside the call, 0 when
   the first attempt answered; absent on timeouts and connection errors),
   `temperature_sent` and `duration_ms`.
-- **Content-free.** Logs never contain exception messages, prompts or responses.
-  They carry the error type, the provider's error code and the ClickHouse code.
-  The full error text goes only to `llm_results.error`.
+- **Content-free.** Logs never contain prompts or responses, and carry an
+  exception's type, the provider's error code and the ClickHouse code rather than
+  its message. Three fields break this rule, each with text that describes the
+  worker's setup, never prompt or output text: after a provider's access error,
+  `batch_aborted` carries the provider's message whole as `provider_message`,
+  naming the principal and resource refused; after a missing model, deployment
+  or project, `row_failed` carries it as `provider_message`; and after a failure
+  to get the worker's credentials, `row_failed` carries the credential library's
+  message as `credential_message`. An internal error's `row_failed` carries the
+  exception's stack frames, never its message.
 - **`tenant_error`** -- an error in a tenant's turn. Fields: `database`,
   `batch_id`, `error_type`, `clickhouse_code` (when there is one), `transient`,
   `consecutive_failures` and `quarantined`. An error before any batch, such as
@@ -213,6 +220,66 @@ their models are paused, log at DEBUG, below the worker's INFO level;
 `turns_deferred` in `tenant_pass_completed` counts the turns they affected.
 These logs carry error codes, never prompt or response content.
 
+### Row errors
+
+A failed row's `llm_results.error` is readable by the tenant, so it never carries
+the worker's infrastructure: account IDs, role or inference-profile ARNs,
+endpoints, or cloud project and resource paths. It holds a fixed message for the
+kind of failure, the provider's error code and, when there is one, its request id:
+
+| Failure | `error` |
+|---|---|
+| Access denied (Bedrock `AccessDeniedException`; Vertex and Foundry 401 and 403) | `Provider denied access (AccessDeniedException), request id …` |
+| Transient error after `RETRY_MAX_ATTEMPTS` | `Provider unavailable after 5 attempts (ReadTimeoutError)` |
+| Invalid request (Bedrock `ValidationException`, botocore's `ParamValidationError`, an Anthropic `invalid_request_error`, Google `INVALID_ARGUMENT`) | `Provider rejected the request (ValidationException), request id …: <message>` |
+| Missing model, deployment or project (Bedrock `ResourceNotFoundException`; on Vertex and Foundry a 404, `not_found_error`, or Google `NOT_FOUND` or `FAILED_PRECONDITION`) | `Provider rejected the request (NotFoundError), request id …: the model, deployment or endpoint isn't available to the worker, or the request is too large for the model` |
+| Any other provider error | `Provider rejected the request (ModelErrorException), request id …` |
+| Any other exception | `Internal error (KeyError)` |
+
+Only an invalid request adds the provider's message, with infrastructure details
+removed: ARNs (plain, URL-encoded or double-encoded), account IDs, access key IDs,
+URLs, cloud hosts, service-account emails, project numbers, resource paths, and
+the configured Vertex project or Foundry resource where it appears as a whole
+name. It's then cut to 500 characters. Removal works from known patterns, so no
+other provider message is stored: one can name the worker's own setup in a shape
+the patterns don't know. Bedrock errors about the worker's own credentials (a
+signature mismatch, an expired or unrecognised token, or STS refusing the
+worker's identity) are stored without their message, since a signature
+mismatch's message quotes the signed request, session token included. Vertex has
+been seen to answer a very large request with its model-not-found error, hence
+the hint's second clause.
+
+Error codes are the provider's own: on Vertex and Foundry they're the Anthropic
+SDK's class names, such as `PermissionDeniedError`. Errors from Google's own
+layer carry no request id. The attempt count is the worker's own
+(`RETRY_MAX_ATTEMPTS`); the SDK's retries (`BEDROCK_MAX_ATTEMPTS`,
+`ANTHROPIC_MAX_ATTEMPTS`) happen inside each attempt. A failure to get
+credentials before any request is sent (no AWS credentials, Workload Identity,
+Entra ID) is stored as `Internal error (<type>)`. The worker's own messages, such
+as invalid params, an aborted batch, a row too old to defer, or a passed
+deadline, are stored as they are.
+
+Every install stores these messages, a single-tenant one included; there's no
+setting to store the raw text. To diagnose a failed row, look up its `row_id` in
+the worker's logs; for a `Batch aborted` row, look up its `batch_id`, since the
+`batch_aborted` record names the row that hit the error:
+
+- **Access denied:** the provider's message, when it sent one, is in
+  `provider_message` on the `batch_aborted` record.
+- **Invalid request:** the redacted message on the row is the only copy; logs
+  carry `error_type` and `error_code`.
+- **Missing model, deployment or project:** the provider's message is in
+  `provider_message` on the `row_failed` record.
+- **Any other provider error:** no message is kept. Logs carry `error_type` and
+  `error_code`, and the row's request id lets the provider trace the call.
+- **Provider unavailable:** each attempt's `llm_call` record carries its
+  `request_id` and `error_code`; the error's message isn't recorded.
+- **Failure to get credentials:** `row_failed` carries the credential library's
+  message as `credential_message`, and so does STS refusing the worker's web
+  identity on Bedrock.
+- **Internal error:** `row_failed` carries `error_type` and the stack frames; the
+  message isn't recorded.
+
 ### Batch deadlines
 
 A batch's writer can record `max_wait_seconds` on its `pending` row: how long
@@ -328,6 +395,12 @@ reach.
   certificate against it. Before upgrading, confirm the bundle signs the
   server's certificate, `CH_HOST` is one of the certificate's names, and the
   file exists; otherwise the worker exits at startup.
+- **`llm_results.error` holds a fixed message.** Earlier versions stored the
+  provider's or exception's full text. A failed row now stores the messages in
+  [Row errors](#row-errors): only an invalid request keeps the provider's
+  message, redacted; an access or configuration error's detail is in the
+  worker's logs; and an unexpected exception shows only its type. Update anything
+  that matches on the old text.
 - **Batches already past their deadline.** On the first pass after the upgrade,
   pending batches more than `DEADLINE_GRACE_SECONDS` past their deadline are
   closed out as failed, without a model call. On a schema without
@@ -448,7 +521,7 @@ src/llm_worker/
   main.py         -- polling loop, tenant rotation, batch orchestration, graceful shutdown
   tenants.py      -- tenant discovery from the user's grants, per-tenant clients
   executor.py     -- provider-agnostic thread pool, retry, throttle deferral, and result mapping
-  errors.py       -- error classification (fatal/transient) and content-free error fields for logs
+  errors.py       -- error classification (fatal/transient), content-free error fields for logs, and redaction of provider messages stored on rows
   call_context.py -- the tenant, batch and row each model call is for
   throttle.py     -- per-model pause shared by worker threads when a backend throttles
   contract.py     -- MC eval contract v1 types + input normalization
