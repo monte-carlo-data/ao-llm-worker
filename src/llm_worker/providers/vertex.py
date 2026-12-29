@@ -11,9 +11,16 @@ from anthropic import AnthropicVertex
 
 from llm_worker.config import VertexConfig
 from llm_worker.providers.anthropic_messages import AnthropicMessagesProvider
+from llm_worker.providers.base import LLMProvider
 
 
 class VertexProvider(AnthropicMessagesProvider):
+    # Vertex rejects a request over its size limit with FAILED_PRECONDITION, the
+    # status it also uses for a project that can't use the model.
+    configuration_hint = (
+        LLMProvider.configuration_hint + ", or the request is too large for the model"
+    )
+
     def __init__(self, config: VertexConfig, client: AnthropicVertex | None = None):
         # AnthropicVertex resolves credentials via google.auth ADC (Workload
         # Identity on GKE); no key is passed. Tests inject a mock client.

@@ -119,9 +119,14 @@ def redact_infrastructure(message: str, names: Iterable[str] = ()) -> str:
     :data:`MAX_PUBLIC_MESSAGE_LENGTH`.
 
     ``names`` are identifiers from the worker's config, such as its GCP project or
-    Azure resource, removed in any case wherever one stands as a whole name (not
-    inside a longer name or word), after the patterns. A name that is itself an
-    ordinary word, such as ``prompt``, is removed wherever that word appears.
+    Azure resource, removed in any case after the patterns. A name is removed unless
+    a letter, digit or hyphen touches it on either side, so ``_`` and ``.`` don't
+    protect it (``acme_quota`` loses ``acme``) and ``acme-ai-deployment`` keeps
+    ``acme-ai``. Text ending in ``2F`` or ``3A`` right before a name also counts as a
+    separator, which covers ``%2F``, ``%3A`` and their double encodings; other
+    encoded bytes don't, so ``%40acme`` keeps ``acme``. A name that is itself an
+    ordinary word, such as ``prompt``, is removed wherever it stands as that word:
+    ``prompt_caching`` loses it, ``prompts`` doesn't.
     """
     for pattern, replacement in _REDACTIONS:
         message = pattern.sub(replacement, message)

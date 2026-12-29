@@ -232,22 +232,23 @@ kind of failure, the provider's error code and, when there is one, its request i
 | Access denied (Bedrock `AccessDeniedException`; Vertex and Foundry 401 and 403) | `Provider denied access (AccessDeniedException), request id …` |
 | Transient error after `RETRY_MAX_ATTEMPTS` | `Provider unavailable after 5 attempts (ReadTimeoutError)` |
 | Invalid request (Bedrock `ValidationException`, botocore's `ParamValidationError`, an Anthropic `invalid_request_error`, Google `INVALID_ARGUMENT`) | `Provider rejected the request (ValidationException), request id …: <message>` |
-| Missing model, deployment or project (Bedrock `ResourceNotFoundException`; on Vertex and Foundry a 404, `not_found_error`, or Google `NOT_FOUND` or `FAILED_PRECONDITION`) | `Provider rejected the request (NotFoundError), request id …: the model, deployment or endpoint isn't available to the worker, or the request is too large for the model` |
+| Missing model, deployment or project (Bedrock `ResourceNotFoundException`; on Vertex and Foundry a 404, `not_found_error`, or Google `NOT_FOUND` or `FAILED_PRECONDITION`) | `Provider rejected the request (NotFoundError), request id …: the model, deployment or endpoint isn't available to the worker` |
 | Any other provider error | `Provider rejected the request (ModelErrorException), request id …` |
 | Any other exception | `Internal error (KeyError)` |
 
 Only an invalid request adds the provider's message, with infrastructure details
 removed: ARNs (plain, URL-encoded or double-encoded), account IDs, access key IDs,
 URLs, cloud hosts, service-account emails, project numbers, resource paths, and
-the configured Vertex project or Foundry resource where it appears as a whole
-name. It's then cut to 500 characters. Removal works from known patterns, so no
+the configured Vertex project or Foundry resource wherever no letter, digit or
+hyphen is joined to it. It's then cut to 500 characters. Removal works from known patterns, so no
 other provider message is stored: one can name the worker's own setup in a shape
 the patterns don't know. Bedrock errors about the worker's own credentials (a
 signature mismatch, an expired or unrecognised token, or STS refusing the
 worker's identity) are stored without their message, since a signature
-mismatch's message quotes the signed request, session token included. Vertex has
-been seen to answer a very large request with its model-not-found error, hence
-the hint's second clause.
+mismatch's message quotes the signed request, session token included. On Vertex
+the hint adds "or the request is too large for the model", because Vertex answers
+a request over its size limit with `FAILED_PRECONDITION`, the status it also uses
+for a project that can't use the model.
 
 Error codes are the provider's own: on Vertex and Foundry they're the Anthropic
 SDK's class names, such as `PermissionDeniedError`. Errors from Google's own
@@ -268,17 +269,22 @@ the worker's logs; for a `Batch aborted` row, look up its `batch_id`, since the
   `provider_message` on the `batch_aborted` record.
 - **Invalid request:** the redacted message on the row is the only copy; logs
   carry `error_type` and `error_code`.
-- **Missing model, deployment or project:** the provider's message is in
-  `provider_message` on the `row_failed` record.
-- **Any other provider error:** no message is kept. Logs carry `error_type` and
-  `error_code`, and the row's request id lets the provider trace the call.
+- **Missing model, deployment or project:** the provider's message, when it sent
+  one, is in `provider_message` on the `row_failed` record.
+- **Any other provider error:** no message is kept, except when STS refuses the
+  worker's web identity on Bedrock (the row reads `Provider rejected the request
+  (AccessDenied)` or another STS code): its message is in `credential_message` on
+  the `row_failed` record. Logs carry `error_type` and `error_code`, and the row's
+  request id, when there is one, lets the provider trace the call.
 - **Provider unavailable:** each attempt's `llm_call` record carries its
   `request_id` and `error_code`; the error's message isn't recorded.
 - **Failure to get credentials:** `row_failed` carries the credential library's
   message as `credential_message`, and so does STS refusing the worker's web
   identity on Bedrock.
-- **Internal error:** `row_failed` carries `error_type` and the stack frames; the
-  message isn't recorded.
+- **Internal error:** `row_failed` carries `error_type`, and the record's top-level
+  `exception` field (not under `mcd`) holds the stack frames. The message isn't
+  recorded, except for a failure to get credentials (above), whose message is in
+  `credential_message`.
 
 ### Batch deadlines
 

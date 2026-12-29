@@ -6,8 +6,8 @@ fixed message for the kind of failure, the provider's error code and request id,
 and, only when the provider says the request itself was invalid, the provider's
 message with those details removed.
 
-The Vertex and Foundry bodies marked as captured are real responses to invalid
-requests, with the project and resource names replaced.
+The Vertex and Foundry bodies marked as captured are real error responses, with the
+project and resource names replaced.
 """
 
 import json
@@ -21,6 +21,7 @@ import pytest
 from azure.core.exceptions import ClientAuthenticationError
 from botocore.exceptions import (
     ClientError,
+    CredentialRetrievalError,
     NoCredentialsError,
     ParamValidationError,
     ReadTimeoutError,
@@ -30,7 +31,7 @@ from google.auth.exceptions import RefreshError
 from llm_worker.clickhouse import LLMInput
 from llm_worker.config import BedrockConfig, FoundryConfig, VertexConfig
 from llm_worker.errors import redact_infrastructure
-from llm_worker.executor import CONFIGURATION_HINT, BatchExecutor
+from llm_worker.executor import BatchExecutor
 from llm_worker.providers.anthropic_messages import AnthropicMessagesProvider
 from llm_worker.providers.base import ErrorDisposition, LLMProvider, LLMResponse
 from llm_worker.providers.bedrock import BedrockProvider
@@ -350,6 +351,18 @@ class TestRedactInfrastructure:
 
         assert GCP_PROJECT not in redacted
 
+    def test_a_configured_name_before_an_underscore_is_removed(self) -> None:
+        assert (
+            redact_infrastructure("acme-prod-llm_quota exceeded", names=(GCP_PROJECT,))
+            == "<redacted>_quota exceeded"
+        )
+
+    def test_a_configured_name_ending_a_longer_word_is_kept(self) -> None:
+        assert (
+            redact_infrastructure("use the bonsai tokenizer", names=("ai",))
+            == "use the bonsai tokenizer"
+        )
+
 
 class TestBedrock:
     def test_access_denied_keeps_no_account_or_role(self, mocker) -> None:
@@ -359,6 +372,7 @@ class TestBedrock:
             f"on resource: {PROFILE_ARN} because no identity-based policy allows "
             f"the bedrock:InvokeModel action (role {ROLE_ARN})",
             request_id="req-ad-1",
+            status=403,
         )
 
         result = _executor(_bedrock(mocker, error)).invoke(_row())
@@ -470,7 +484,7 @@ class TestBedrock:
 
         assert result.error == (
             "Provider rejected the request (ResourceNotFoundException), request id "
-            f"req-nf-1: {CONFIGURATION_HINT}"
+            f"req-nf-1: {LLMProvider.configuration_hint}"
         )
         assert _record(caplog, "row_failed").provider_message == (
             f"Model {PROFILE_ARN} not found"
@@ -572,7 +586,7 @@ class TestAnthropicMessages:
         result = _executor(_vertex(mocker, error)).invoke(_row())
 
         assert result.error == (
-            f"Provider rejected the request (NotFoundError): {CONFIGURATION_HINT}"
+            f"Provider rejected the request (NotFoundError): {VertexProvider.configuration_hint}"
         )
         assert (
             _record(caplog, "row_failed").provider_message
@@ -594,7 +608,7 @@ class TestAnthropicMessages:
         result = _executor(_vertex(mocker, error)).invoke(_row())
 
         assert result.error == (
-            f"Provider rejected the request (BadRequestError): {CONFIGURATION_HINT}"
+            f"Provider rejected the request (BadRequestError): {VertexProvider.configuration_hint}"
         )
         assert GCP_PROJECT in _record(caplog, "row_failed").provider_message
 
@@ -637,7 +651,7 @@ class TestAnthropicMessages:
 
         assert result.error == (
             "Provider rejected the request (NotFoundError), request id apim-1: "
-            f"{CONFIGURATION_HINT}"
+            f"{LLMProvider.configuration_hint}"
         )
         assert _record(caplog, "row_failed").provider_message.startswith(
             "The API deployment claude-x does not exist."
@@ -688,7 +702,7 @@ class TestAnthropicMessages:
         result = _executor(_anthropic(mocker, error)).invoke(_row())
 
         assert result.error == (
-            f"Provider rejected the request (NotFoundError): {CONFIGURATION_HINT}"
+            f"Provider rejected the request (NotFoundError): {LLMProvider.configuration_hint}"
         )
         assert _record(caplog, "row_failed").provider_message == "Resource not found"
 
@@ -743,7 +757,8 @@ class TestConfiguredNames:
 
 class TestCredentialErrors:
     """A failure to get the worker's own credentials keeps its message off the row
-    and logs it as ``credential_message``."""
+    and logs it as ``credential_message``; a signature error's message is logged
+    nowhere."""
 
     @pytest.mark.parametrize(
         ("provider", "error"),
@@ -756,6 +771,12 @@ class TestCredentialErrors:
                 ),
             ),
             ("bedrock", NoCredentialsError()),
+            (
+                "bedrock",
+                CredentialRetrievalError(
+                    provider="container-role", error_msg="metadata unreachable"
+                ),
+            ),
         ],
     )
     def test_internal_error_on_the_row_message_in_the_log(
@@ -845,7 +866,9 @@ class TestAuthMessageIsLogged:
 
     def test_batch_aborted_logs_the_provider_message(self, mocker, caplog) -> None:
         error = _client_error(
-            "AccessDeniedException", f"User: {SESSION_ARN} is not authorized"
+            "AccessDeniedException",
+            f"User: {SESSION_ARN} is not authorized",
+            status=403,
         )
         caplog.set_level(logging.ERROR)
 
@@ -892,3 +915,152 @@ class TestAuthMessageIsLogged:
         _executor(_anthropic(mocker, error)).invoke(_row())
 
         assert all("echoes the prompt" not in str(r.__dict__) for r in caplog.records)
+
+
+class TestConfigurationHint:
+    def test_the_size_clause_is_vertex_only(self, mocker) -> None:
+        bedrock = _client_error("ResourceNotFoundException", "Model not found")
+        foundry = _sdk_error(404, json.dumps(FOUNDRY_DEPLOYMENT_NOT_FOUND).encode())
+        vertex = _sdk_error(404, json.dumps(VERTEX_MODEL_NOT_FOUND).encode())
+        first = ": the model, deployment or endpoint isn't available to the worker"
+
+        assert _executor(_bedrock(mocker, bedrock)).invoke(_row()).error.endswith(first)
+        assert _executor(_foundry(mocker, foundry)).invoke(_row()).error.endswith(first)
+        assert (
+            _executor(_vertex(mocker, vertex))
+            .invoke(_row())
+            .error.endswith(first + ", or the request is too large for the model")
+        )
+
+    def test_vertex_size_limit_stores_the_size_clause(self, mocker) -> None:
+        # Vertex's answer to a request over its size limit, wrapped in a list.
+        body = [
+            {
+                "error": {
+                    "code": 400,
+                    "message": "The message size (30037042 bytes) exceeds 30.000MB "
+                    "limit.",
+                    "status": "FAILED_PRECONDITION",
+                }
+            }
+        ]
+        exc = _sdk_error(400, json.dumps(body).encode())
+
+        result = _executor(_vertex(mocker, exc)).invoke(_row())
+
+        assert result.error.endswith("or the request is too large for the model")
+
+    def test_a_list_wrapped_google_body_reaches_the_gate(self, mocker, caplog) -> None:
+        caplog.set_level(logging.ERROR)
+        invalid = [
+            {
+                "error": {
+                    "code": 400,
+                    "message": "max_tokens must be at least 1",
+                    "status": "INVALID_ARGUMENT",
+                }
+            }
+        ]
+        not_allowed = [
+            {
+                "error": {
+                    "code": 400,
+                    "message": f"Project {GCP_PROJECT} is not allowed to use Publisher "
+                    "Model claude-x",
+                    "status": "FAILED_PRECONDITION",
+                }
+            }
+        ]
+
+        stored = _executor(
+            _vertex(mocker, _status_error(anthropic.BadRequestError, 400, invalid))
+        ).invoke(_row())
+        caplog.clear()
+        hinted = _executor(
+            _vertex(mocker, _status_error(anthropic.BadRequestError, 400, not_allowed))
+        ).invoke(_row())
+
+        assert stored.error.endswith(": max_tokens must be at least 1")
+        assert hinted.error.endswith(VertexProvider.configuration_hint)
+        assert GCP_PROJECT in _record(caplog, "row_failed").provider_message
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            {"type": "invalid_request_error", "message": "MARKER prompt text"},
+            {
+                "code": 404,
+                "status": "INVALID_ARGUMENT",
+                "message": "MARKER prompt text",
+            },
+        ],
+    )
+    def test_an_invalid_request_at_404_is_stored_not_logged(
+        self, mocker, caplog, error: dict
+    ) -> None:
+        caplog.set_level(logging.ERROR)
+        exc = _sdk_error(404, json.dumps({"type": "error", "error": error}).encode())
+
+        result = _executor(_vertex(mocker, exc)).invoke(_row())
+
+        assert result.error == (
+            "Provider rejected the request (NotFoundError): MARKER prompt text"
+        )
+        assert all("MARKER" not in str(r.__dict__) for r in caplog.records)
+
+
+class TestCredentialGuards:
+    """The guards that keep a credential error's message, and an access or retry
+    row's message, out of every row and log, whatever the gate does."""
+
+    @pytest.mark.parametrize(
+        ("code", "status", "operation"),
+        [
+            ("InvalidSignatureException", 403, "Converse"),
+            ("IncompleteSignatureException", 400, "Converse"),
+            ("ExpiredTokenException", 400, "Converse"),
+            ("UnrecognizedClientException", 403, "Converse"),
+            ("ValidationException", 403, "Converse"),
+            ("AccessDenied", 403, "AssumeRoleWithWebIdentity"),
+            ("ValidationError", 400, "AssumeRoleWithWebIdentity"),
+        ],
+    )
+    def test_a_credential_error_has_no_message(
+        self, mocker, code: str, status: int, operation: str
+    ) -> None:
+        # The one choke point for the row and every log, whatever the disposition.
+        error = _client_error(
+            code, "x-amz-security-token:MARKER", status=status, operation=operation
+        )
+
+        assert _bedrock(mocker, error).error_message(error) == ""
+
+    @pytest.mark.parametrize(
+        "disposition", [ErrorDisposition.ABORT_BATCH, ErrorDisposition.RETRY]
+    )
+    def test_access_and_retry_rows_never_carry_a_message(self, disposition) -> None:
+        result = _executor(_AlwaysDescribes(disposition)).invoke(_row())
+
+        assert "MARKER" not in result.error
+        assert LLMProvider.configuration_hint not in result.error
+
+
+class _AlwaysDescribes(LLMProvider):
+    def __init__(self, disposition: ErrorDisposition) -> None:
+        super().__init__()
+        self._disposition = disposition
+
+    def complete(self, request) -> LLMResponse:
+        raise RuntimeError("x")
+
+    def classify_error(self, exc: BaseException) -> ErrorDisposition:
+        return self._disposition
+
+    def error_message(self, exc: BaseException) -> str | None:
+        return "MARKER"
+
+    def message_describes_request(self, exc: BaseException) -> bool:
+        return True
+
+    def message_describes_configuration(self, exc: BaseException) -> bool:
+        return True

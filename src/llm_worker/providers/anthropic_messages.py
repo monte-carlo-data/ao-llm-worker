@@ -98,9 +98,10 @@ class AnthropicMessagesProvider(LLMProvider):
         )
 
     def message_describes_configuration(self, exc: BaseException) -> bool:
-        # A model, deployment or project that's missing or not enabled: Vertex
-        # answers with a Google-shaped NOT_FOUND or FAILED_PRECONDITION, Foundry
-        # with not_found_error (code DeploymentNotFound).
+        # A configuration error: any 404, whatever its body (a gateway's own
+        # included); a not_found_error, such as Foundry's DeploymentNotFound; or
+        # Google's NOT_FOUND or FAILED_PRECONDITION, which Vertex also uses for a
+        # request over its size limit.
         if not isinstance(exc, APIStatusError):
             return False
         error = _error_object(exc)

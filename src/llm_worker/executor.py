@@ -40,14 +40,6 @@ logger = logging.getLogger(__name__)
 # finishes, which can be a retry backoff or a slow call.
 _FUTURES_WAIT_SLICE_SECONDS = 0.5
 
-# Stored on a row for a configuration error in place of the provider's message,
-# which names the worker's own setup. Vertex has been seen to answer a very
-# large request with the same not-found error, hence the second clause.
-CONFIGURATION_HINT = (
-    "the model, deployment or endpoint isn't available to the worker, "
-    "or the request is too large for the model"
-)
-
 
 class _Stopped(Exception):
     """Raised inside a call attempt when the worker is stopping."""
@@ -141,14 +133,13 @@ class BatchExecutor:
     def _public_error(self, exc: BaseException, disposition: ErrorDisposition) -> str:
         """The error stored on a failed row, which the tenant can read.
 
-        A fixed message for the kind of failure, the provider's error code and,
-        when there is one, its request id. A ``FAIL_ROW`` error adds the
+        For a provider error, a fixed message for the kind of failure, its error
+        code and, when there is one, its request id. A ``FAIL_ROW`` error adds the
         provider's message, after :func:`redact_infrastructure`, only when the
         provider says the request itself was invalid; a configuration error adds a
-        fixed hint instead, and its message is logged. An exception that isn't a
-        provider error (``error_message`` returns None) is reported as
-        ``Internal error`` with only its type. An access error's message names the
-        worker's credentials, so it's logged instead; an outage's is left out.
+        fixed hint instead. A ``FAIL_ROW`` exception that isn't a provider error
+        (``error_message`` returns None) is reported as ``Internal error`` with
+        only its type. An access error's or an outage's message is never stored.
         """
         code = self._provider.error_code(exc)
         request_id = self._provider.error_request_id(exc)
@@ -174,7 +165,7 @@ class BatchExecutor:
             )
             text += f": {redacted}"
         elif self._provider.message_describes_configuration(exc):
-            text += f": {CONFIGURATION_HINT}"
+            text += f": {self._provider.configuration_hint}"
         return text
 
     def _interruptible_sleep(self, seconds: float) -> None:
@@ -437,6 +428,7 @@ class BatchExecutor:
                 or (
                     disposition == ErrorDisposition.FAIL_ROW
                     and self._provider.message_describes_configuration(e)
+                    and not self._provider.message_describes_request(e)
                 )
             ):
                 log_fields["provider_message"] = provider_message

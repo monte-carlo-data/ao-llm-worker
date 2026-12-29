@@ -134,6 +134,12 @@ class LLMProvider(ABC):
     # any provider message the tenant can read.
     infrastructure_names: tuple[str, ...] = ()
 
+    # Stored on a row for a configuration error in place of the provider's
+    # message, which names the worker's own setup.
+    configuration_hint: str = (
+        "the model, deployment or endpoint isn't available to the worker"
+    )
+
     def __init__(self) -> None:
         # Resolved model refs learned to reject a custom temperature. Per-model,
         # not process-wide: a single provider instance serves many models (it
